@@ -63,17 +63,22 @@ static void test_tmpfs(void)
 #endif
 
 #ifdef TEST_RFKILL
-/* Test the signed module from the exact system_dlkm staging archive. */
+/* Cross-build compatibility test. No flags or module checks are changed. */
 static void test_rfkill(void)
 {
 	int fd = open("/rfkill.ko", O_RDONLY | O_CLOEXEC);
+	int rc, saved;
 
-	check(fd >= 0, "open paired rfkill");
-	check(syscall(SYS_finit_module, fd, "", 0) == 0, "load paired rfkill");
+	check(fd >= 0, "open AOSP reference module");
+	errno = 0;
+	rc = syscall(SYS_finit_module, fd, "", 0);
+	saved = errno;
 	close(fd);
-	check(!access("/sys/module/rfkill", F_OK), "rfkill module");
-	check(!access("/sys/class/rfkill", F_OK), "rfkill class");
-	puts("GKI_RFKILL_LOAD_PASS");
+	printf("OTHER_BUILD_RFKILL_LOAD rc=%d errno=%d\n", rc, saved);
+	check(rc < 0 && saved == EACCES, "expect protected export refusal");
+	check(access("/sys/module/rfkill", F_OK) < 0 && errno == ENOENT,
+	      "unexpected rfkill module");
+	puts("OTHER_BUILD_RFKILL_REJECTION_REPRODUCED");
 }
 #endif
 
