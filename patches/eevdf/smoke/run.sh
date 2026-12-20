@@ -19,7 +19,7 @@ aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o 
 rc=0
 timeout --kill-after=10s 180s qemu-system-aarch64 \
     -machine virt,gic-version=3 -cpu cortex-a57 -accel tcg,thread=multi \
-    -smp "$cpus" -m 2048 -no-reboot -display none -monitor none -serial stdio \
+    -smp "$cpus" -m 2048 -nodefaults -nic none -no-reboot -display none -monitor none -serial stdio \
     -kernel "$image" -initrd "$tmp/initrd.gz" \
     -append 'earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=7 nokaslr panic=1 rdinit=/init' \
     > "$log" 2>&1 || rc=$?
