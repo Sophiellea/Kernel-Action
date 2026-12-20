@@ -1,43 +1,134 @@
-name: ACK arm64 boot diagnostics
+name: ACK Android 6.1 queue observer
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
-  boot:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        cpus: [4, 8]
-        image: [cfs, eevdf]
         include:
-          - image: cfs
-            id: '50605308377'
-            sha: '9a190c4cbc00d513a160c3169600173f80fc1e596ba00cf961d33c31e369e263'
-          - image: eevdf
-            id: '50608607331'
-            sha: 'b7479f5c45d026df5f2ad6c55f612d179e7e6b6fe4118f49c875ec199170f5dd'
+          - variant: original
+            revision: 9955dd9aba9865d5fa54ad32226fa892737b41f1
+          - variant: revised
+            revision: 45ec23e622cc0e22ecad8e5b0bed35c78ed5ed17
+    env:
+      CONFIG: android14-6.1-LTS
+      ACK_COMMIT: 9025edaf034ac0f9dd9423455934c31b101e807a
+      KLEAF_COMMIT: 8d85f3153a14cf38afdec1fc6346eb3dc0a34aea
+      SCHEDULER: eevdf
+      FLAVOR: observer-${{ matrix.variant }}
+      GOOGLE_SOURCE_URL: "https://android.googlesource.com"
+      BAZEL_CACHE_DIR: ${{ github.workspace }}/.cache/bazel
+      BAZEL_TMP_DIR: ${{ github.workspace }}/.cache/tmp
+      BAZEL_CACHE_KEY: observer-${{ github.run_id }}-${{ matrix.variant }}
     steps:
+      - name: 初始化构建空间
+        uses: easimon/maximize-build-space@master
+        with:
+          # Bazel 磁盘缓存也必须放在工作区所在的大容量卷，根分区需留出足够余量给 runner 日志
+          root-reserve-mb: 16384
+          temp-reserve-mb: 2048
+          swap-size-mb: 8192
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+
+      - name: 安装环境依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves
+
+      - name: 准备 Bazel 磁盘缓存
+        run: |
+          mkdir -p "$BAZEL_CACHE_DIR" "$BAZEL_TMP_DIR"
+          df -h "$BAZEL_CACHE_DIR" "$HOME"
+
+      - name: 恢复 Bazel 磁盘缓存
+        id: bazel-cache
+        uses: actions/cache/restore@v5
+        env:
+          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
+          RUNNER_TEMP: ${{ env.BAZEL_TMP_DIR }}
+        with:
+          path: ${{ env.BAZEL_CACHE_DIR }}
+          key: ${{ env.BAZEL_CACHE_KEY }}
+          restore-keys: |
+            bazel-ack-6195-exp/android14-6.1.195-eevdf-
+
+      - name: 同步内核源码
+        run: |
+          mkdir -p ./git-repo
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ./git-repo/repo
+          chmod a+rx ./git-repo/repo
+          mkdir -p "$CONFIG"
+          cd "$CONFIG"
+          $GITHUB_WORKSPACE/./git-repo/repo init --depth=1 -u $GOOGLE_SOURCE_URL/kernel/manifest -b common-android14-6.1-lts --repo-rev=v2.16
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/scheduler.xml <<EOF
+          <manifest>
+            <extend-project name="kernel/common" revision="$ACK_COMMIT" upstream="refs/heads/android14-6.1-lts" />
+            <extend-project name="kernel/build" revision="$KLEAF_COMMIT" upstream="refs/heads/main-kernel-build-2023" />
+          </manifest>
+          EOF
+          $GITHUB_WORKSPACE/./git-repo/repo --trace sync -c -j$(nproc --all) --no-tags --fail-fast
+          test "$(git -C common rev-parse HEAD)" = "$ACK_COMMIT"
+          test "$(git -C build/kernel rev-parse HEAD)" = "$KLEAF_COMMIT"
+          mkdir -p "$GITHUB_WORKSPACE/checks"
+          "$GITHUB_WORKSPACE/git-repo/repo" manifest -r -o "$GITHUB_WORKSPACE/checks/manifest.xml"
+          printf 'workflow=%s\ncommon=%s\nkleaf=%s\nscheduler=%s\nflavor=%s\n' \
+            "$GITHUB_SHA" "$ACK_COMMIT" "$KLEAF_COMMIT" "$SCHEDULER" "$FLAVOR" > "$GITHUB_WORKSPACE/checks/inputs.txt"
+
       - uses: actions/checkout@v7
         with:
+          ref: ${{ matrix.revision }}
+          path: experiment
           persist-credentials: false
-      - name: Fetch original kernel by run and verify SHA-256
+          sparse-checkout: patches/eevdf
+      - uses: actions/checkout@v7
+        with:
+          path: observer
+          persist-credentials: false
+          sparse-checkout: ci/queue-observer
+      - name: Apply the exact EEVDF series and add identical test subscribers
+        run: |
+          set -eu
+          echo "series=${{ matrix.revision }}" >> checks/inputs.txt
+          bash experiment/patches/eevdf/apply.sh "$CONFIG/common"
+          python3 observer/ci/queue-observer/install.py "$CONFIG/common"
+      - name: Build the test-only ACK image
+        timeout-minutes: 90
         env:
-          GH_TOKEN: ${{ github.token }}
+          TMPDIR: ${{ env.BAZEL_TMP_DIR }}
         run: |
-          gh run download "${{ matrix.id }}" --repo "$GITHUB_REPOSITORY" --name 'Image-6.1.195-ack-${{ matrix.image }}-1' --dir original
-          echo "${{ matrix.sha }}  original/Image" | sha256sum -c -
-      - name: Install ARM64 QEMU and initramfs tooling
+          cd "$CONFIG"
+          tools/bazel run --disk_cache="$BAZEL_CACHE_DIR" --lto=thin //common:kernel_aarch64_abi_dist -- --dist_dir=out/experiment
+      - name: Observe membership at switches and enqueue and dequeue pairs
+        timeout-minutes: 12
         run: |
+          set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-      - name: Boot and run scheduler tests
-        run: bash patches/eevdf/smoke/run.sh original/Image '${{ matrix.image }}' serial.log '${{ matrix.cpus }}'
+          for cpus in 1 4; do
+            log="$GITHUB_WORKSPACE/checks/serial-$cpus.log"
+            bash observer/ci/queue-observer/run.sh "$CONFIG/out/experiment/Image" eevdf "$log" "$cpus"
+            grep -Fq 'OBS_READY=1' "$log"
+            grep -Eq 'OBS_SLEEPS=[1-9]' "$log"
+            if [[ "${{ matrix.variant }}" == revised ]]; then
+              for key in MISMATCH DUPLICATE WRONG_CPU VISIBLE; do
+                grep -Eq "^OBS_${key}=0[[:space:]]*$" "$log"
+              done
+            else
+              grep -Eq 'OBS_MISMATCH=[1-9]' "$log"
+            fi
+          done
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: serial-${{ matrix.image }}-${{ matrix.cpus }}
-          path: serial.log
+          name: observer-${{ matrix.variant }}
+          path: |
+            checks/inputs.txt
+            checks/serial-*.log
