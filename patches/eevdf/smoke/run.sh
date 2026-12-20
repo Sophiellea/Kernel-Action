@@ -17,11 +17,11 @@ aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o 
     find . -print0 | cpio --null -o --format=newc --owner=0:0 | gzip -1 > "$tmp/initrd.gz"
 )
 rc=0
-timeout --kill-after=10s 180s qemu-system-aarch64 \
-    -machine virt,gic-version=3 -cpu cortex-a57 -accel tcg,thread=multi \
+timeout --kill-after=10s 300s qemu-system-aarch64 \
+    -machine virt,gic-version=3,mte=on -cpu max -accel tcg,thread=multi \
     -smp "$cpus" -m 2048 -nodefaults -nic none -no-reboot -display none -monitor none -serial stdio \
     -kernel "$image" -initrd "$tmp/initrd.gz" \
-    -append 'earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=7 nokaslr panic=1 rdinit=/init' \
+    -append 'earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=7 kasan=on kasan.mode=sync panic=1 rdinit=/init' \
     > "$log" 2>&1 || rc=$?
 tail -110 "$log"
 if (( rc != 0 )) || grep -Eq 'Kernel panic|BUG:|Oops:|WARNING: CPU:|SCHED_SMOKE_FAIL|Unable to handle kernel|soft lockup|rcu.*stall' "$log"; then

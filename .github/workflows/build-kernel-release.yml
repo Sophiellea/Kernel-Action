@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpus: [1, 4]
+        cpus: [4, 8]
         image: [cfs, eevdf]
         include:
           - image: cfs

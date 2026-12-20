@@ -81,7 +81,7 @@ int main(void)
 				write_file("/cg/test/cgroup.procs", "0");
 			if (setpriority(PRIO_PROCESS, 0, i % 7))
 				_exit(10);
-			for (j = 0; j < 80; j++) {
+			for (j = 0; j < 320; j++) {
 				if (!(j % 10)) {
 					CPU_ZERO(&cpus);
 					CPU_SET((i + j / 10) % n, &cpus);
