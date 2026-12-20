@@ -1,4 +1,4 @@
-name: ACK 6.1 stopper selection regression
+name: ACK 6.1 early wake, affinity and stopper regression
 on:
   workflow_dispatch:
 permissions:
@@ -10,10 +10,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: old
-            revision: d2de2387158c15fddb2410f2f5c2402762c540b5
-          - variant: fixed
-            revision: ff15bcb90b7c753a595d82f330ab384cc878f86c
+          - variant: mixed
+            revision: cf917006fe11fc023ed64aa1f32f6de136c085fa
     env:
       CONFIG: android14-6.1-LTS
       ACK_COMMIT: 9025edaf034ac0f9dd9423455934c31b101e807a
@@ -92,13 +90,15 @@ jobs:
         with:
           path: observer
           persist-credentials: false
-          sparse-checkout: ci/drain-observer
-      - name: Apply the exact EEVDF series and instrument the stop boundary
+          sparse-checkout: |
+            ci/queue-observer
+            ci/mixed-observer
+      - name: Apply the exact EEVDF series and add QEMU-only path counters
         run: |
           set -eu
           echo "series=${{ matrix.revision }}" >> checks/inputs.txt
           bash experiment/patches/eevdf/apply.sh "$CONFIG/common"
-          python3 observer/ci/drain-observer/install.py "$CONFIG/common" "${{ matrix.variant }}"
+          python3 observer/ci/mixed-observer/install.py "$CONFIG/common"
       - name: Build the test-only ACK image
         timeout-minutes: 90
         env:
@@ -106,18 +106,20 @@ jobs:
         run: |
           cd "$CONFIG"
           tools/bazel run --disk_cache="$BAZEL_CACHE_DIR" --lto=thin //common:kernel_aarch64_abi_dist -- --dist_dir=out/experiment
-      - name: Check selection on the CPU stopper with no runnable fair work
-        timeout-minutes: 12
+      - name: Repeat 4-CPU stopper trials and concurrent userspace stress
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-          log="$GITHUB_WORKSPACE/checks/serial-4.log"
-          bash observer/ci/drain-observer/run.sh "$CONFIG/out/experiment/Image" "${{ matrix.variant }}" "$log" 4
+          for boot in 1 2 3; do
+            log="$GITHUB_WORKSPACE/checks/serial-4-$boot.log"
+            bash observer/ci/mixed-observer/run.sh "$CONFIG/out/experiment/Image" eevdf "$log" 4
+          done
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: stopper-${{ matrix.variant }}
+          name: stopper-matrix-${{ matrix.variant }}
           path: |
             checks/inputs.txt
             checks/manifest.xml
