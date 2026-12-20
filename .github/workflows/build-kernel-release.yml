@@ -1,4 +1,4 @@
-name: ACK Android 6.1 queue observer
+name: ACK 6.1 stopper selection regression
 on:
   workflow_dispatch:
 permissions:
@@ -10,10 +10,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: original
-            revision: 9955dd9aba9865d5fa54ad32226fa892737b41f1
-          - variant: revised
-            revision: 45ec23e622cc0e22ecad8e5b0bed35c78ed5ed17
+          - variant: old
+            revision: d2de2387158c15fddb2410f2f5c2402762c540b5
+          - variant: fixed
+            revision: ff15bcb90b7c753a595d82f330ab384cc878f86c
     env:
       CONFIG: android14-6.1-LTS
       ACK_COMMIT: 9025edaf034ac0f9dd9423455934c31b101e807a
@@ -92,13 +92,13 @@ jobs:
         with:
           path: observer
           persist-credentials: false
-          sparse-checkout: ci/queue-observer
-      - name: Apply the exact EEVDF series and add identical test subscribers
+          sparse-checkout: ci/drain-observer
+      - name: Apply the exact EEVDF series and instrument the stop boundary
         run: |
           set -eu
           echo "series=${{ matrix.revision }}" >> checks/inputs.txt
           bash experiment/patches/eevdf/apply.sh "$CONFIG/common"
-          python3 observer/ci/queue-observer/install.py "$CONFIG/common"
+          python3 observer/ci/drain-observer/install.py "$CONFIG/common" "${{ matrix.variant }}"
       - name: Build the test-only ACK image
         timeout-minutes: 90
         env:
@@ -106,29 +106,22 @@ jobs:
         run: |
           cd "$CONFIG"
           tools/bazel run --disk_cache="$BAZEL_CACHE_DIR" --lto=thin //common:kernel_aarch64_abi_dist -- --dist_dir=out/experiment
-      - name: Observe membership at switches and enqueue and dequeue pairs
+      - name: Check selection on the CPU stopper with no runnable fair work
         timeout-minutes: 12
         run: |
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-          for cpus in 1 4; do
-            log="$GITHUB_WORKSPACE/checks/serial-$cpus.log"
-            bash observer/ci/queue-observer/run.sh "$CONFIG/out/experiment/Image" eevdf "$log" "$cpus"
-            grep -Fq 'OBS_READY=1' "$log"
-            grep -Eq 'OBS_SLEEPS=[1-9]' "$log"
-            if [[ "${{ matrix.variant }}" == revised ]]; then
-              for key in MISMATCH DUPLICATE WRONG_CPU VISIBLE; do
-                grep -Eq "^OBS_${key}=0[[:space:]]*$" "$log"
-              done
-            else
-              grep -Eq 'OBS_MISMATCH=[1-9]' "$log"
-            fi
-          done
+          log="$GITHUB_WORKSPACE/checks/serial-4.log"
+          bash observer/ci/drain-observer/run.sh "$CONFIG/out/experiment/Image" "${{ matrix.variant }}" "$log" 4
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: observer-${{ matrix.variant }}
+          name: stopper-${{ matrix.variant }}
           path: |
             checks/inputs.txt
+            checks/manifest.xml
             checks/serial-*.log
+            ${{ env.CONFIG }}/out/experiment/abi.stg
+            ${{ env.CONFIG }}/out/experiment/abi_diff/
+            ${{ env.CONFIG }}/out/experiment/kernel_aarch64_Module.symvers
