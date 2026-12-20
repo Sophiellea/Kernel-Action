@@ -125,5 +125,5 @@ jobs:
             checks/manifest.xml
             checks/serial-*.log
             ${{ env.CONFIG }}/out/experiment/abi.stg
-            ${{ env.CONFIG }}/out/experiment/abi_diff/
+            ${{ env.CONFIG }}/out/experiment/abi_stgdiff/
             ${{ env.CONFIG }}/out/experiment/kernel_aarch64_Module.symvers
