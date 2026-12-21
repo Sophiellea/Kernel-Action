@@ -416,6 +416,10 @@ static void exercise_sleepers(int n)
 #include "live_queue.h"
 #endif
 
+#ifdef TEST_HOTPLUG
+#include "live_hotplug.h"
+#endif
+
 int main(void)
 {
 	int i, j, n, fd, status;
@@ -487,6 +491,9 @@ int main(void)
 #ifdef TEST_BORE_TIMING
 	test_live_timing(n);
 	check(live_verify_ctl(n, n == 1 ? 14 : 26), "BORE timing final mode");
+#endif
+#ifdef TEST_HOTPLUG
+	test_hotplug(n);
 #endif
 	puts("SCHED_SMOKE_GROUP_READY");
 	for (i = 0; i < 12; i++) {

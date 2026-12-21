@@ -16,7 +16,10 @@ live=0
 stress=0
 groups_test=0
 timing_test=0
+hotplug=0
 case "$engine" in
+    bore703-hotplug-off) engine=eevdf; bore_options+=(-DTEST_BORE_OFF -DTEST_HOTPLUG); boot_mode=0; hotplug=1 ;;
+    bore703-hotplug-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_HOTPLUG); live=1; hotplug=1 ;;
     bore703-timing) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_TIMING); live=1; timing_test=1 ;;
     bore703-groups) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_GROUPS); live=1; groups_test=1 ;;
     bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
@@ -65,6 +68,17 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( hotplug )); then
+    if (( live )); then
+        expected='steps=11 transitions=4 generation=6'
+    else
+        expected='steps=3 transitions=0 generation=0'
+    fi
+    grep -Eq "^BORE_HOTPLUG_PASS $expected slice_mismatches=0[[:space:]]*$" "$log" || {
+        echo "::error::CPU hotplug or base slice scaling check failed"
+        exit 1
+    }
 fi
 if (( timing_test )); then
     cases=3
