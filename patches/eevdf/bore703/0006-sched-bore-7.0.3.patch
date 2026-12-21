@@ -1,28 +1,65 @@
 diff --git a/include/linux/sched/task.h b/include/linux/sched/task.h
-index 8715702d4ef89ec8c728d909af7c569c0e79eb12..7540bc7c748eb962d19fed008f11ca0579fbed87 100644
+index 8715702d4ef89ec8c728d909af7c569c0e79eb12..1c7806295b3a94535deac3f1d1332e26199c48d8 100644
 --- a/include/linux/sched/task.h
 +++ b/include/linux/sched/task.h
-@@ -63,6 +63,9 @@ extern void init_idle(struct task_struct *idle, int cpu);
+@@ -63,6 +63,10 @@ extern void init_idle(struct task_struct *idle, int cpu);
  
  extern int sched_alloc_eevdf(struct task_struct *p, int node);
  extern void sched_free_eevdf(struct task_struct *p);
++extern u16 bore_fork_snapshot(struct task_struct *p);
 +extern void task_fork_bore(struct task_struct *p, struct task_struct *parent,
-+			   u64 clone_flags, u64 now);
++			   u64 clone_flags, u64 now, u16 previous);
 +extern void sched_bore_futex_wait(bool waiting);
  extern int sched_fork(unsigned long clone_flags, struct task_struct *p);
  extern void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs);
  extern void sched_post_fork(struct task_struct *p);
 diff --git a/kernel/fork.c b/kernel/fork.c
-index ce07ae69f217fed961483443005dde7c9eba4bd1..86161787f0ae636f498e71c516171090b2ad5d69 100644
+index ce07ae69f217fed961483443005dde7c9eba4bd1..3a0c8a5d0ce0815e547e2473edfe7cb569c81400 100644
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -2627,6 +2627,10 @@ static __latent_entropy struct task_struct *copy_process(
+@@ -1064,7 +1064,8 @@ void set_task_stack_end_magic(struct task_struct *tsk)
+ 	*stackend = STACK_END_MAGIC;	/* for overflow detection */
+ }
+ 
+-static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
++static struct task_struct *dup_task_struct(struct task_struct *orig, int node,
++					   u16 *bore_previous)
+ {
+ 	struct task_struct *tsk;
+ 	int err;
+@@ -1075,6 +1076,8 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+ 	if (!tsk)
+ 		return NULL;
+ 
++	/* Later allocations can sleep and reset the parent's burst. */
++	*bore_previous = bore_fork_snapshot(orig);
+ 	err = arch_dup_task_struct(tsk, orig);
+ 	/* Do not let the child borrow or free the parent's scheduler state. */
+ 	tsk->se.android_kabi_reserved1 = 0;
+@@ -2236,6 +2239,7 @@ static __latent_entropy struct task_struct *copy_process(
+ 					struct kernel_clone_args *args)
+ {
+ 	int pidfd = -1, retval;
++	u16 bore_previous;
+ 	struct task_struct *p;
+ 	struct multiprocess_signals delayed;
+ 	struct file *pidfile = NULL;
+@@ -2325,7 +2329,7 @@ static __latent_entropy struct task_struct *copy_process(
+ 		goto fork_out;
+ 
+ 	retval = -ENOMEM;
+-	p = dup_task_struct(current, node);
++	p = dup_task_struct(current, node, &bore_previous);
+ 	if (!p)
+ 		goto fork_out;
+ 	p->flags &= ~PF_KTHREAD;
+@@ -2627,6 +2631,10 @@ static __latent_entropy struct task_struct *copy_process(
  	p->start_time = ktime_get_ns();
  	p->start_boottime = ktime_get_boottime_ns();
  
 +	/* Private state is bound and the child is still unpublished. */
 +	if (likely(p->pid))
-+		task_fork_bore(p, current, clone_flags, p->start_time);
++		task_fork_bore(p, current, clone_flags, p->start_time, bore_previous);
 +
  	/*
  	 * Make it visible to the rest of the system, but dont wake it up yet.
@@ -55,10 +92,10 @@ index ff1738cecd4c543cc4a3768771fbc6614f3d5c0f..00a13b2e13e1294b2f21c8d3550f94d8
  obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
 diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..6786f70310e1d5aeb88d769812b4e8fe97bacf57
+index 0000000000000000000000000000000000000000..d7ab7720ff2b905d8cf68436011947148851d2d8
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,355 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Burst-Oriented Response Enhancer (BORE) CPU Scheduler
@@ -123,19 +160,24 @@ index 0000000000000000000000000000000000000000..6786f70310e1d5aeb88d769812b4e8fe
 +	return min_t(u32, (excess * BORE_PENALTY_SCALE) >> 10, BORE_MAX_PENALTY);
 +}
 +
-+u8 effective_prio_bore(struct task_struct *p)
++u8 bore_weight_index(struct task_struct *p, int effective)
 +{
 +	struct bore_ctx *ctx = bore_ctx(p);
 +	int prio = p->static_prio - MAX_RT_PRIO;
 +
 +#ifdef CONFIG_RT_MUTEXES
 +	/* Leave Android's in-class priority donation in force until deboost. */
-+	if (READ_ONCE(p->pi_top_task) && p->prio >= MAX_RT_PRIO && p->prio < p->normal_prio)
-+		return min_t(int, p->prio - MAX_RT_PRIO, NICE_WIDTH - 1);
++	if (effective >= MAX_RT_PRIO && effective < p->normal_prio)
++		return min_t(int, effective - MAX_RT_PRIO, NICE_WIDTH - 1);
 +#endif
 +	if (ctx)
 +		prio += READ_ONCE(ctx->penalty) >> 8;
 +	return clamp_t(int, prio, 0, NICE_WIDTH - 1);
++}
++
++u8 effective_prio_bore(struct task_struct *p)
++{
++	return bore_weight_index(p, p->prio);
 +}
 +
 +static void bore_update_penalty(struct task_struct *p)
@@ -345,10 +387,17 @@ index 0000000000000000000000000000000000000000..6786f70310e1d5aeb88d769812b4e8fe
 +	return bore_publish(&samples, ctx, &ctx->subtree, now);
 +}
 +
-+void task_fork_bore(struct task_struct *p, struct task_struct *parent,
-+		    u64 clone_flags, u64 now)
++u16 bore_fork_snapshot(struct task_struct *p)
 +{
-+	struct bore_ctx *ctx = bore_ctx(p), *from = bore_ctx(parent);
++	struct bore_ctx *ctx = bore_ctx(p);
++
++	return ctx ? READ_ONCE(ctx->prev_penalty) : 0;
++}
++
++void task_fork_bore(struct task_struct *p, struct task_struct *parent,
++		    u64 clone_flags, u64 now, u16 previous)
++{
++	struct bore_ctx *ctx = bore_ctx(p);
 +	u16 inherited;
 +
 +	if (!ctx || p->sched_class != &fair_sched_class)
@@ -362,8 +411,7 @@ index 0000000000000000000000000000000000000000..6786f70310e1d5aeb88d769812b4e8fe
 +		inherited = bore_inherit_subtree(parent, clone_flags, now);
 +	read_unlock(&tasklist_lock);
 +
-+	if (from)
-+		inherited = max_t(u16, inherited, READ_ONCE(from->prev_penalty));
++	inherited = max(inherited, previous);
 +	ctx->prev_penalty = inherited;
 +	ctx->penalty = (p->flags & PF_KTHREAD) ? 0 : inherited;
 +
@@ -404,7 +452,7 @@ index 0000000000000000000000000000000000000000..6786f70310e1d5aeb88d769812b4e8fe
 +	pr_info("BORE CPU Scheduler modification 7.0.3 by Masahito Suzuki (fixed)\n");
 +}
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index a03dbd896444495a87eebee204bbf3f3b8ffee5d..ef164f32ac512ed631d275c7ba2c6999a80f5efd 100644
+index a03dbd896444495a87eebee204bbf3f3b8ffee5d..5e094dfc1d72c4d881c14e3012ec25d8b7f4789f 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -128,7 +128,7 @@ DEFINE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
@@ -416,16 +464,41 @@ index a03dbd896444495a87eebee204bbf3f3b8ffee5d..ef164f32ac512ed631d275c7ba2c6999
  
  #ifdef CONFIG_SCHED_DEBUG
  /*
-@@ -1309,7 +1309,7 @@ int tg_nop(struct task_group *tg, void *data)
+@@ -1307,9 +1307,9 @@ int tg_nop(struct task_group *tg, void *data)
+ }
+ #endif
  
- static void set_load_weight(struct task_struct *p, bool update_load)
+-static void set_load_weight(struct task_struct *p, bool update_load)
++static void set_load_weight(struct task_struct *p, bool update_load, int effective)
  {
 -	int prio = p->static_prio - MAX_RT_PRIO;
-+	int prio = effective_prio_bore(p);
++	int prio = bore_weight_index(p, effective);
  	struct load_weight *load = &p->se.load;
  
  	/*
-@@ -4639,19 +4639,26 @@ EXPORT_SYMBOL(wake_up_state);
+@@ -2216,12 +2216,18 @@ EXPORT_SYMBOL_GPL(deactivate_task);
+ static void block_task_eevdf(struct rq *rq, struct task_struct *p, unsigned int state)
+ {
+ 	int flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
++	bool delay = false;
+ 
+-	if (!EEVDF_DELAY_DEQUEUE || p->sched_class != &fair_sched_class ||
++	/* Reweight before deciding whether to defer the Android dequeue hooks. */
++	if (p->sched_class == &fair_sched_class) {
++		delay = fair_prepare_sleep(p);
++		flags |= DEQUEUE_BORE_ACCOUNTED;
++	}
++
++	if (!EEVDF_DELAY_DEQUEUE || !delay ||
+ 	    is_special_task_state(state) ||
+ 	    (state & (TASK_FROZEN | TASK_WAKING | TASK_RTLOCK_WAIT)) ||
+-	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE)) ||
+-	    !fair_task_may_delay(p)) {
++	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE))) {
+ 		/* Keep ACK 6.1 on_rq ordering for every immediate sleep. */
+ 		if (p->sched_contributes_to_load)
+ 			rq->nr_uninterruptible++;
+@@ -4639,19 +4645,26 @@ EXPORT_SYMBOL(wake_up_state);
  
  int sched_alloc_eevdf(struct task_struct *p, int node)
  {
@@ -456,7 +529,7 @@ index a03dbd896444495a87eebee204bbf3f3b8ffee5d..ef164f32ac512ed631d275c7ba2c6999
  }
  
  /*
-@@ -4671,6 +4678,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+@@ -4671,6 +4684,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
  	p->se.nr_migrations		= 0;
  	p->se.vruntime			= 0;
  	eevdf_reset_entity(&p->se);
@@ -464,32 +537,71 @@ index a03dbd896444495a87eebee204bbf3f3b8ffee5d..ef164f32ac512ed631d275c7ba2c6999
  	INIT_LIST_HEAD(&p->se.group_node);
  
  #ifdef CONFIG_FAIR_GROUP_SCHED
-@@ -4933,6 +4941,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+@@ -4917,7 +4931,6 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 			p->static_prio = NICE_TO_PRIO(0);
+ 
+ 		p->prio = p->normal_prio = p->static_prio;
+-		set_load_weight(p, false);
+ 
+ 		/*
+ 		 * We don't need the reset flag anymore after the fork. It has
+@@ -4933,6 +4946,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
  	else
  		p->sched_class = &fair_sched_class;
  
 +	/* Drop the transient weight copied from the parent before seeding PELT. */
-+	set_load_weight(p, false);
++	set_load_weight(p, false, p->normal_prio);
  	init_entity_runnable_average(&p->se);
  	trace_android_rvh_finish_prio_fork(p);
  
-@@ -7363,8 +7373,14 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
- 			p->dl.pi_se = &p->dl;
+@@ -7364,7 +7379,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
  		else if (rt_prio(oldprio))
  			p->rt.timeout = 0;
--		else if (!task_has_idle_policy(p))
+ 		else if (!task_has_idle_policy(p))
 -			reweight_task(p, prio - MAX_RT_PRIO);
-+		else if (!task_has_idle_policy(p)) {
-+			int idx = prio - MAX_RT_PRIO;
-+
-+			/* Honour a PI boost, restore the score when it ends. */
-+			if (prio == p->normal_prio)
-+				idx = min(39, idx + (bore_ctx(p)->penalty >> 8));
-+			reweight_task(p, idx);
-+		}
++			reweight_task(p, bore_weight_index(p, prio));
  	}
  
  	__setscheduler_prio(p, prio);
+@@ -7431,9 +7446,9 @@ void set_user_nice(struct task_struct *p, long nice)
+ 		put_prev_task(rq, p);
+ 
+ 	p->static_prio = NICE_TO_PRIO(nice);
+-	set_load_weight(p, true);
+ 	old_prio = p->prio;
+ 	p->prio = effective_prio(p);
++	set_load_weight(p, true, p->prio);
+ 
+ 	if (queued)
+ 		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
+@@ -7747,7 +7762,7 @@ static inline void __setscheduler_dl_pi(int newprio, int policy,
+ #endif /* !CONFIG_RT_MUTEXES */
+ 
+ static void __setscheduler_params(struct task_struct *p,
+-		const struct sched_attr *attr)
++		const struct sched_attr *attr, int newprio)
+ {
+ 	int policy = attr->sched_policy;
+ 
+@@ -7776,7 +7791,8 @@ static void __setscheduler_params(struct task_struct *p,
+ 	 */
+ 	p->rt_priority = attr->sched_priority;
+ 	p->normal_prio = normal_prio(p);
+-	set_load_weight(p, true);
++	/* p->prio reflects the previous policy until __setscheduler_prio(). */
++	set_load_weight(p, true, newprio);
+ }
+ 
+ /*
+@@ -8055,7 +8071,7 @@ change:
+ 	prev_class = p->sched_class;
+ 
+ 	if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {
+-		__setscheduler_params(p, attr);
++		__setscheduler_params(p, attr, newprio);
+ 		__setscheduler_prio(p, newprio);
+ 		__setscheduler_dl_pi(newprio, policy, p, &queue_flags);
+ 		trace_android_rvh_setscheduler(p);
 @@ -10139,8 +10155,9 @@ void __init sched_init(void)
  	unsigned long ptr = 0;
  	int i;
@@ -501,6 +613,15 @@ index a03dbd896444495a87eebee204bbf3f3b8ffee5d..ef164f32ac512ed631d275c7ba2c6999
  
  	/* Make sure the linker didn't screw up */
  	BUG_ON(&idle_sched_class != &fair_sched_class + 1 ||
+@@ -10289,7 +10306,7 @@ void __init sched_init(void)
+ #endif
+ 	}
+ 
+-	set_load_weight(&init_task, false);
++	set_load_weight(&init_task, false, init_task.normal_prio);
+ 
+ 	/*
+ 	 * The boot idle thread does lazy MMU switching as well:
 diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
 index 700cf8c8832d103351d5414d94dd5d87954db74c..6ff854982c0e1c602f7b15cbe7e867ba1043009a 100644
 --- a/kernel/sched/debug.c
@@ -521,7 +642,7 @@ index 700cf8c8832d103351d5414d94dd5d87954db74c..6ff854982c0e1c602f7b15cbe7e867ba
  			   READ_ONCE(eevdf_state(&p->se)->deadline));
  		SEQ_printf(m, "%-45s:%21llu\n", "eevdf.slice",
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff996613c3c9 100644
+index 817c1880531e2589d2e228d550fe56f5c36be0db..b4fb5950484e89a3a72dc1b42c25ba6b8954a16e 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -65,10 +65,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(sched_stat_runtime);
@@ -706,7 +827,30 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  }
  
  static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
-@@ -5522,6 +5554,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+@@ -5492,12 +5524,20 @@ static void set_entity_delayed(struct sched_entity *se, bool delayed)
+ 	}
+ }
+ 
++static void bore_account_sleep(struct cfs_rq *cfs_rq, struct task_struct *p)
++{
++	if (cfs_rq->curr == &p->se)
++		update_curr(cfs_rq);
++	bore_note_sleep(p, rq_clock(rq_of(cfs_rq)));
++	restart_burst_bore(p);
++}
++
+ /* Called only for the current fair task with the rq lock held. */
+-bool fair_task_may_delay(struct task_struct *p)
++bool fair_prepare_sleep(struct task_struct *p)
+ {
+ 	struct cfs_rq *cfs_rq = task_cfs_rq(p);
+ 
+-	update_curr(cfs_rq);
++	bore_account_sleep(cfs_rq, p);
+ 	return !entity_eligible(cfs_rq, &p->se);
+ }
+ 
+@@ -5522,6 +5562,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
  		update_load_avg(cfs_rq, se, 0);
  		se_update_runnable(se);
  		update_stats_dequeue_fair(cfs_rq, se, flags);
@@ -715,7 +859,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  		set_entity_delayed(se, true);
  		return false;
  	}
-@@ -5577,20 +5611,19 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+@@ -5577,20 +5619,19 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
  	return true;
  }
  
@@ -739,7 +883,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  		if (se != cfs_rq->curr)
  			__enqueue_entity(cfs_rq, se);
  		cfs_rq->nr_running++;
-@@ -6076,7 +6109,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
+@@ -6076,7 +6117,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
  
  		if (se->on_rq) {
  			if (eevdf_state(se)->sched_delayed)
@@ -748,7 +892,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  			break;
  		}
  		enqueue_entity(qcfs_rq, se, ENQUEUE_WAKEUP);
-@@ -6752,7 +6785,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -6752,7 +6793,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
  
  	if (flags & ENQUEUE_DELAYED) {
@@ -757,7 +901,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  		check_update_overutilized_status(rq);
  		goto enqueue_throttle;
  	}
-@@ -6760,7 +6793,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -6760,7 +6801,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  	for_each_sched_entity(se) {
  		if (se->on_rq) {
  			if (eevdf_state(se)->sched_delayed)
@@ -766,25 +910,21 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  			break;
  		}
  		cfs_rq = cfs_rq_of(se);
-@@ -6967,6 +7000,17 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -6967,8 +7008,12 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  	if (!task_delayed(p)) {
  		util_est_dequeue(&rq->cfs, p);
  		util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
-+		/* Charge the last execution interval before resetting the burst.
-+		 * Final delayed removals bypass this method in the 6.1 port.
-+		 */
-+		if ((flags & DEQUEUE_SLEEP) && !(flags & DEQUEUE_DELAYED)) {
-+			struct cfs_rq *cfs_rq = task_cfs_rq(p);
-+
-+			if (cfs_rq->curr == &p->se)
-+				update_curr(cfs_rq);
-+			bore_note_sleep(p, rq_clock(rq));
-+			restart_burst_bore(p);
-+		}
++		/* Other callers of deactivate_task() skip the core sleep decision. */
++		if ((flags & DEQUEUE_SLEEP) &&
++		    !(flags & (DEQUEUE_DELAYED | DEQUEUE_BORE_ACCOUNTED)))
++			bore_account_sleep(task_cfs_rq(p), p);
  	}
- 	dequeue_entities(rq, &p->se, flags);
+-	dequeue_entities(rq, &p->se, flags);
++	dequeue_entities(rq, &p->se, flags & ~DEQUEUE_BORE_ACCOUNTED);
  	hrtick_update(rq);
-@@ -8405,7 +8449,7 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
+ }
+ 
+@@ -8405,7 +8450,7 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
  	if (ignore)
  		return;
  
@@ -793,7 +933,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  	    ((wake_flags & WF_FORK) && sysctl_sched_child_runs_first &&
  	     entity_eligible(cfs_rq, pse)))
  		cancel_protect_slice(se);
-@@ -8656,19 +8700,16 @@ static void yield_task_fair(struct rq *rq)
+@@ -8656,19 +8701,16 @@ static void yield_task_fair(struct rq *rq)
  	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
  	struct sched_entity *se = &curr->se;
  
@@ -817,7 +957,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  	/*
  	 * Tell update_rq_clock() that we've just updated,
  	 * so we don't do microscopic update in schedule()
-@@ -12749,6 +12790,8 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
+@@ -12749,6 +12791,8 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
  static void switched_to_fair(struct rq *rq, struct task_struct *p)
  {
  	attach_task_cfs_rq(p);
@@ -827,7 +967,7 @@ index 817c1880531e2589d2e228d550fe56f5c36be0db..1bcd0caf026b20b88ef624e96011ff99
  	if (task_on_rq_queued(p)) {
  		/*
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
-index 10b541f472cb0980b0852360eea6f8069f51500b..83366cb7260d5f383f90dc54b5ebcf74e5a2652c 100644
+index 10b541f472cb0980b0852360eea6f8069f51500b..694723c1a3b289a9beba658e95fc821700121bea 100644
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
 @@ -768,7 +768,8 @@ struct dl_rq {
@@ -840,7 +980,7 @@ index 10b541f472cb0980b0852360eea6f8069f51500b..83366cb7260d5f383f90dc54b5ebcf74
  
  struct eevdf_entity {
  #ifdef CONFIG_SMP
-@@ -800,6 +801,56 @@ static inline struct eevdf_entity *eevdf_state(const struct sched_entity *se)
+@@ -800,6 +801,57 @@ static inline struct eevdf_entity *eevdf_state(const struct sched_entity *se)
  	return (struct eevdf_entity *)(unsigned long)se->android_kabi_reserved1;
  }
  
@@ -887,6 +1027,7 @@ index 10b541f472cb0980b0852360eea6f8069f51500b..83366cb7260d5f383f90dc54b5ebcf74
 +void bore_reweight_task(struct task_struct *p, int prio);
 +void bore_note_sleep(struct task_struct *p, u64 now);
 +u64 bore_credit_ns(struct task_struct *p);
++u8 bore_weight_index(struct task_struct *p, int effective);
 +u8 effective_prio_bore(struct task_struct *p);
 +void update_curr_bore(struct task_struct *p, u64 delta_exec);
 +void restart_burst_bore(struct task_struct *p);
@@ -897,3 +1038,27 @@ index 10b541f472cb0980b0852360eea6f8069f51500b..83366cb7260d5f383f90dc54b5ebcf74
  static inline void eevdf_bind(struct sched_entity *se, struct eevdf_entity *state)
  {
  	se->android_kabi_reserved1 = (unsigned long)state;
+@@ -2301,11 +2353,13 @@ extern const u32		sched_prio_to_wmult[40];
+ #define ENQUEUE_DELAYED		0x200
+ #define DEQUEUE_DELAYED		0x200
+ #define DEQUEUE_ALLOW_DELAY	0x400
++#define DEQUEUE_BORE_ACCOUNTED	0x800
+ 
+ /* Keep private scheduler flags out of existing Android vendor callbacks. */
+ static inline int sched_hook_flags(int flags)
+ {
+-	return flags & ~(ENQUEUE_INITIAL | ENQUEUE_DELAYED | DEQUEUE_ALLOW_DELAY);
++	return flags & ~(ENQUEUE_INITIAL | ENQUEUE_DELAYED |
++			 DEQUEUE_ALLOW_DELAY | DEQUEUE_BORE_ACCOUNTED);
+ }
+ 
+ static inline bool task_delayed(const struct task_struct *p)
+@@ -2316,7 +2370,7 @@ static inline bool task_delayed(const struct task_struct *p)
+ /* Build-time isolation of task and group delay, never a runtime knob. */
+ #define EEVDF_DELAY_DEQUEUE	1
+ 
+-bool fair_task_may_delay(struct task_struct *p);
++bool fair_prepare_sleep(struct task_struct *p);
+ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);
+ #ifdef CONFIG_SMP
+ void finish_delayed_before_stop(struct rq *rq);

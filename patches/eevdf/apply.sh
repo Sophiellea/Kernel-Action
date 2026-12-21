@@ -49,7 +49,7 @@ if [[ ${2:-eevdf} == bore703 ]]; then
     grep -Fq 'obj-y += bore.o' kernel/sched/Makefile
     grep -Fq 'sched_init_bore();' kernel/sched/core.c
     grep -Fq 'finish_delayed_before_stop(rq);' kernel/sched/core.c
-    grep -Fq 'task_fork_bore(p, current, clone_flags, p->start_time);' kernel/fork.c
+    grep -Fq 'task_fork_bore(p, current, clone_flags, p->start_time, bore_previous);' kernel/fork.c
     grep -Fq 'sched_bore_futex_wait(false);' kernel/futex/waitwake.c
     grep -Fq 'update_curr_bore(curtask, delta_exec);' kernel/sched/fair.c
     grep -Fq 'requeue_delayed_entity(se, flags);' kernel/sched/fair.c
