@@ -407,6 +407,11 @@ static void exercise_sleepers(int n)
 	puts("SCHED_SMOKE_REMOTE_UPDATES=128");
 }
 
+#ifdef TEST_BORE_GROUPS
+#include "live_groups.h"
+#include "live_queue.h"
+#endif
+
 int main(void)
 {
 	int i, j, n, fd, status;
@@ -470,6 +475,11 @@ int main(void)
 	write_file("/cg/cgroup.subtree_control", "+cpu");
 	check(mkdir("/cg/test", 0755) == 0, "mkdir test");
 	write_file("/cg/test/cpu.weight", "75");
+#ifdef TEST_BORE_GROUPS
+	test_live_groups(n);
+	test_live_queue(n);
+	check(live_verify_ctl(n, 30), "BORE group and queue final mode");
+#endif
 	puts("SCHED_SMOKE_GROUP_READY");
 	for (i = 0; i < 12; i++) {
 		pid_t p = fork();

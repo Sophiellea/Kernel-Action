@@ -14,7 +14,9 @@ bore_options=()
 boot_mode=
 live=0
 stress=0
+groups_test=0
 case "$engine" in
+    bore703-groups) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_GROUPS); live=1; groups_test=1 ;;
     bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
     bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
     bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
@@ -61,6 +63,11 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( groups_test )); then
+    grep -Fq 'BORE_LIVE_GROUPS_PASS transitions=16 moves=32 weights=32 renice=32 idle=16 restores=16 generation=18' "$log"
+    [[ $(grep -c '^BORE_LIVE_QUEUE gen=' "$log") -eq 12 ]]
+    grep -Fq 'BORE_LIVE_QUEUE_PASS levels=3 transitions=12 generation=30' "$log"
 fi
 if (( stress )); then
     migrations=0
