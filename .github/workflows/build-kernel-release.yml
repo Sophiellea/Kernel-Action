@@ -11,12 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       scheduler:
-        description: '纯 ACK 对照或固定启用 BORE 7.0.3'
+        description: '纯 ACK 对照、固定 BORE 7.0.3 或双启动模式验证'
         required: true
         type: choice
         default: eevdf
         options:
           - bore703
+          - bore703-mode
           - eevdf
           - eevdf-nodefer
           - cfs
@@ -71,7 +72,7 @@ jobs:
             exit 1
           fi
           [[ "$ACK_ONLY" == true && "$PATCH_ONLY" == false && "$HOUJI_CFS" == baseline ]]
-          [[ "$SCHEDULER" == bore703 || "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
+          [[ "$SCHEDULER" == bore703-mode || "$SCHEDULER" == bore703 || "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
           case "$HOUJI_CFS" in
             baseline) ;;
@@ -513,15 +514,24 @@ jobs:
 
       - name: 在 arm64 QEMU 启动本次对照 Image 并测试调度
         if: inputs.ack_only || inputs.kernel_patch_only
-        timeout-minutes: 12
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+          smoke="$GITHUB_WORKSPACE/experiment/patches/eevdf/smoke/run.sh"
+          image="$CONFIG/out/experiment/Image"
+          rc=0
           for cpus in 1 4; do
-            bash "$GITHUB_WORKSPACE/experiment/patches/eevdf/smoke/run.sh" \
-              "$CONFIG/out/experiment/Image" "$SCHEDULER" "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus"
+            if [[ "$SCHEDULER" == bore703-mode ]]; then
+              for mode in off on; do
+                bash "$smoke" "$image" "bore703-$mode" "$GITHUB_WORKSPACE/checks/serial-$mode-$cpus.log" "$cpus" || rc=1
+              done
+            else
+              bash "$smoke" "$image" "$SCHEDULER" "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus"
+            fi
           done
+          exit "$rc"
 
       - name: 保存 ACK Bazel 磁盘缓存
         if: ${{ always() && inputs.ack_only && steps.bazel-cache.outputs.cache-hit != 'true' }}

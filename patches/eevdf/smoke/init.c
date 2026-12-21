@@ -11,12 +11,22 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#if defined(TEST_BORE_ON)
+#ifndef TEST_BORE
+#define TEST_BORE 1
+#endif
+#define EXPECT_BORE 1
+#elif defined(TEST_BORE_OFF)
+#define EXPECT_BORE 0
+#endif
 #if defined(TEST_RFKILL) || defined(TEST_BORE)
 #include <sys/syscall.h>
 #endif
 #ifdef TEST_BORE
 #include <linux/futex.h>
 #include <sys/mman.h>
+#endif
+#if defined(TEST_BORE) || defined(TEST_BORE_OFF)
 #include <time.h>
 #endif
 #include <unistd.h>
@@ -41,9 +51,9 @@ static void check(int ok, const char *msg)
 	}
 }
 
-#ifdef TEST_BORE
+#if defined(TEST_BORE) || defined(TEST_BORE_OFF)
 struct bore_sample {
-	unsigned long long burst, weight;
+	unsigned long long burst, weight, base_slice;
 	unsigned int penalty, score, waiting;
 };
 
@@ -52,6 +62,10 @@ static int read_bore(const char *path, struct bore_sample *s)
 	FILE *fp = fopen(path, "r");
 	char line[256], version[32] = "";
 	unsigned int delay = 0, seen = 0;
+#ifdef EXPECT_BORE
+	unsigned int enabled = 2;
+	unsigned long long generation = 1;
+#endif
 
 	if (!fp)
 		return 0;
@@ -71,13 +85,56 @@ static int read_bore(const char *path, struct bore_sample *s)
 			seen |= 32;
 		else if (sscanf(line, "se.load.weight : %llu", &s->weight) == 1)
 			seen |= 64;
+#ifdef EXPECT_BORE
+		else if (sscanf(line, "bore.enabled : %u", &enabled) == 1)
+			seen |= 128;
+		else if (sscanf(line, "bore.generation : %llu", &generation) == 1)
+			seen |= 256;
+		else if (sscanf(line, "eevdf.base_slice_ns : %llu", &s->base_slice) == 1)
+			seen |= 512;
+#endif
 	}
 	if (ferror(fp))
 		seen = 0;
 	fclose(fp);
-	return seen == 127 && !strcmp(version, "7.0.3") && delay == 1 &&
+#ifdef EXPECT_BORE
+	if (enabled != EXPECT_BORE || generation || !s->base_slice || seen != 1023)
+		return 0;
+#else
+	if (seen != 127)
+		return 0;
+#endif
+	return !strcmp(version, "7.0.3") && delay == 1 &&
 	       s->score <= 39 && s->penalty <= 10239 && s->waiting <= 1;
 }
+
+#ifdef EXPECT_BORE
+static unsigned long long check_bore_boot(int cpus)
+{
+	struct bore_sample s;
+	struct stat st;
+	char value[8];
+	int fd = open("/proc/sys/kernel/sched_bore", O_RDONLY);
+
+	check(fd >= 0, "sched_bore open");
+	check(!fstat(fd, &st) && (st.st_mode & 0777) == 0444, "sched_bore mode");
+	check(read(fd, value, sizeof(value)) == 2 &&
+	      value[0] == '0' + EXPECT_BORE && value[1] == '\n', "sched_bore value");
+	close(fd);
+	check(read_bore("/proc/self/sched", &s) && !s.waiting, "BORE boot fields");
+	if (!EXPECT_BORE) {
+		unsigned int factor = 1;
+
+		for (int n = cpus < 8 ? cpus : 8; n > 1; n >>= 1)
+			factor++;
+		if (s.base_slice != 700000ULL * factor)
+			printf("BORE_OFF_SLICE_MISMATCH expected=%u actual=%llu\n",
+			       700000U * factor, s.base_slice);
+		check(s.base_slice == 700000ULL * factor, "EEVDF OFF LOG scaling");
+	}
+	return s.base_slice;
+}
+#endif
 
 static long long cpu_ns(void)
 {
@@ -87,6 +144,68 @@ static long long cpu_ns(void)
 		_exit(20);
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
+#endif
+
+#ifdef TEST_BORE_OFF
+static int bore_off_worker(void)
+{
+	volatile unsigned long v = 1;
+
+	alarm(15);
+	for (int nice_val = 0; nice_val <= 5; nice_val += 5) {
+		struct bore_sample s;
+		long long start, elapsed;
+		unsigned int expected = (nice_val ? 335U : 1024U) << 10;
+
+		if (setpriority(PRIO_PROCESS, 0, nice_val) ||
+		    getpriority(PRIO_PROCESS, 0) != nice_val)
+			return 51;
+		start = cpu_ns();
+		do {
+			for (int j = 0; j < 65536; j++)
+				v = v * 1664525UL + 1013904223UL;
+			elapsed = cpu_ns() - start;
+		} while (elapsed < 64000000LL);
+		if (!read_bore("/proc/self/sched", &s))
+			return 52;
+		printf("BORE_OFF nice=%d cpu_ns=%lld burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
+		       nice_val, elapsed, s.burst, s.penalty, s.score, s.weight);
+		if (s.burst || s.penalty || s.score || s.waiting || s.weight != expected)
+			return 53;
+	}
+	return 0;
+}
+
+static void test_bore_off(void)
+{
+	int status;
+	pid_t p = fork();
+
+	check(p >= 0, "BORE OFF fork");
+	if (!p)
+		_exit(bore_off_worker());
+	for (int i = 0; i < 5000; i++) {
+		pid_t done = waitpid(p, &status, WNOHANG);
+
+		check(done >= 0, "BORE OFF waitpid");
+		if (done == p) {
+			if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+				printf("BORE_OFF_WORKER_STATUS=%d\n", status);
+				stop(0);
+			}
+			puts("BORE_OFF_NICE0_NICE5_PASS");
+			puts("SCHED_SMOKE_BORE=7.0.3");
+			return;
+		}
+		usleep(1000);
+	}
+	errno = ETIMEDOUT;
+	check(0, "BORE OFF worker deadline");
+}
+#endif
+
+#if defined(TEST_BORE) && !defined(TEST_BORE_OFF)
+#include "bore_wait_extra.h"
 
 static int bore_worker(int *word)
 {
@@ -127,7 +246,7 @@ static int bore_worker(int *word)
 		    s.weight == (weights[s.score < 19 ? s.score : 19] << 10)) {
 			printf("BORE_ACTIVE burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
 			       s.burst, s.penalty, s.score, s.weight);
-			return 0;
+			return bore_nice_and_sleep(s, weights);
 		}
 	}
 	printf("BORE_MISMATCH burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
@@ -323,8 +442,14 @@ int main(void)
 		puts("SCHED_SMOKE_ENGINE=cfs");
 	}
 
-#ifdef TEST_BORE
+#ifdef EXPECT_BORE
+	unsigned long long base_slice = check_bore_boot(n);
+#endif
+#ifdef TEST_BORE_OFF
+	test_bore_off();
+#elif defined(TEST_BORE)
 	test_bore();
+	test_bore_wait_extra();
 #endif
 	check(mount("none", "/cg", "cgroup2", 0, NULL) == 0, "mount cpu cgroup");
 	write_file("/cg/cgroup.subtree_control", "+cpu");
@@ -366,5 +491,10 @@ int main(void)
 	}
 	check(rmdir("/cg/test") == 0, "rmdir test");
 	puts("SCHED_SMOKE_WORKERS=12");
+#ifdef EXPECT_BORE
+	check(check_bore_boot(n) == base_slice, "BORE base slice changed");
+	printf("BORE_BOOT enabled=%d generation=0 sysctl_mode=0444 delay_dequeue=1 base_slice_ns=%llu\n",
+	       EXPECT_BORE, base_slice);
+#endif
 	stop(1);
 }

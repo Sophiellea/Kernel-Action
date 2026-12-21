@@ -1,0 +1,527 @@
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index d7ab7720ff2b905d8cf68436011947148851d2d8..5182f6e925935c7287ae88ffa9a6e018b48c2763 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -3,16 +3,18 @@
+  * Burst-Oriented Response Enhancer (BORE) CPU Scheduler
+  * Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
+  *
+- * Fixed policy from linux6.12.37-bore-7.0.3 for Android 14 / 6.1.
++ * Boot-selectable policy from linux6.12.37-bore-7.0.3 for Android 14 / 6.1.
+  * Keep all data in the private task allocation shared with EEVDF.
+  */
+ #include <linux/cpuset.h>
++#include <linux/init.h>
+ #include <linux/math64.h>
+ #include <linux/sched/clock.h>
+ #include <linux/sched/cputime.h>
+ #include <linux/sched/isolation.h>
+ #include <linux/sched/nohz.h>
+ #include <linux/spinlock_api.h>
++#include <linux/sysctl.h>
+ #include <asm/switch_to.h>
+ #include "sched.h"
+ 
+@@ -27,6 +29,46 @@
+ 
+ static u32 bore_reciprocal[BORE_SAMPLE_LIMIT + 1] __ro_after_init;
+ 
++/* Validate each whole policy before allowing transitions on a live rq. */
++int sched_bore_mode __ro_after_init = 1;
++
++static int __init bore_setup(char *value)
++{
++	if (!value || (strcmp(value, "0") && strcmp(value, "1")))
++		return -EINVAL;
++	sched_bore_mode = value[0] == '1';
++	return 0;
++}
++early_param("sched_bore", bore_setup);
++
++#ifdef CONFIG_SYSCTL
++static int bore_mode_read(struct ctl_table *table, int write, void *buffer,
++			  size_t *lenp, loff_t *ppos)
++{
++	if (write)
++		return -EPERM;
++	return proc_dointvec(table, 0, buffer, lenp, ppos);
++}
++
++static struct ctl_table bore_sysctls[] = {
++	{
++		.procname = "sched_bore",
++		.data = &sched_bore_mode,
++		.maxlen = sizeof(sched_bore_mode),
++		.mode = 0444,
++		.proc_handler = bore_mode_read,
++	},
++	{}
++};
++
++static int __init bore_sysctl_init(void)
++{
++	register_sysctl_init("kernel", bore_sysctls);
++	return 0;
++}
++late_initcall(bore_sysctl_init);
++#endif
++
+ void bore_note_sleep(struct task_struct *p, u64 now)
+ {
+ 	bore_ctx(p)->credit_sleep = now;
+@@ -293,7 +335,7 @@ u16 bore_fork_snapshot(struct task_struct *p)
+ {
+ 	struct bore_ctx *ctx = bore_ctx(p);
+ 
+-	return ctx ? READ_ONCE(ctx->prev_penalty) : 0;
++	return bore_enabled() && ctx ? READ_ONCE(ctx->prev_penalty) : 0;
+ }
+ 
+ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
+@@ -302,7 +344,7 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
+ 	struct bore_ctx *ctx = bore_ctx(p);
+ 	u16 inherited;
+ 
+-	if (!ctx || p->sched_class != &fair_sched_class)
++	if (!bore_enabled() || !ctx || p->sched_class != &fair_sched_class)
+ 		return;
+ 
+ 	/* The child's private allocation was zeroed, not copied by dup_task_struct. */
+@@ -348,8 +390,11 @@ void __init sched_init_bore(void)
+ {
+ 	unsigned int i;
+ 
++	sysctl_sched_tunable_scaling = bore_enabled() ? SCHED_TUNABLESCALING_NONE :
++						      SCHED_TUNABLESCALING_LOG;
+ 	for (i = 2; i <= BORE_SAMPLE_LIMIT; i++)
+ 		bore_reciprocal[i] = div64_u64(0xffffffffULL + i, i);
+ 	reset_task_bore(&init_task);
+-	pr_info("BORE CPU Scheduler modification 7.0.3 by Masahito Suzuki (fixed)\n");
++	pr_info("BORE CPU Scheduler modification 7.0.3 by Masahito Suzuki (boot mode %d)\n",
++		sched_bore_mode);
+ }
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 5e094dfc1d72c4d881c14e3012ec25d8b7f4789f..bc9f82261ce0149708ae345287eeb61a53de5f46 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1309,7 +1309,8 @@ int tg_nop(struct task_group *tg, void *data)
+ 
+ static void set_load_weight(struct task_struct *p, bool update_load, int effective)
+ {
+-	int prio = bore_weight_index(p, effective);
++	int prio = bore_enabled() ? bore_weight_index(p, effective) :
++				    p->static_prio - MAX_RT_PRIO;
+ 	struct load_weight *load = &p->se.load;
+ 
+ 	/*
+@@ -2216,18 +2217,20 @@ EXPORT_SYMBOL_GPL(deactivate_task);
+ static void block_task_eevdf(struct rq *rq, struct task_struct *p, unsigned int state)
+ {
+ 	int flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
++	bool bore = bore_enabled();
+ 	bool delay = false;
+ 
+ 	/* Reweight before deciding whether to defer the Android dequeue hooks. */
+-	if (p->sched_class == &fair_sched_class) {
++	if (bore && p->sched_class == &fair_sched_class) {
+ 		delay = fair_prepare_sleep(p);
+ 		flags |= DEQUEUE_BORE_ACCOUNTED;
+ 	}
+ 
+-	if (!EEVDF_DELAY_DEQUEUE || !delay ||
++	if (!EEVDF_DELAY_DEQUEUE || p->sched_class != &fair_sched_class ||
+ 	    is_special_task_state(state) ||
+ 	    (state & (TASK_FROZEN | TASK_WAKING | TASK_RTLOCK_WAIT)) ||
+-	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE))) {
++	    ((state & TASK_FREEZABLE) && (state & TASK_UNINTERRUPTIBLE)) ||
++	    !(bore ? delay : fair_task_may_delay(p))) {
+ 		/* Keep ACK 6.1 on_rq ordering for every immediate sleep. */
+ 		if (p->sched_contributes_to_load)
+ 			rq->nr_uninterruptible++;
+@@ -4664,6 +4667,7 @@ void sched_free_eevdf(struct task_struct *p)
+ 
+ void sched_bore_futex_wait(bool waiting)
+ {
++	/* Record the wait itself independently of the active scheduling policy. */
+ 	WRITE_ONCE(bore_ctx(current)->futex_waiting, waiting);
+ }
+ 
+@@ -4900,6 +4904,8 @@ late_initcall(sched_core_sysctl_init);
+  */
+ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ {
++	bool bore = bore_enabled();
++
+ 	trace_android_rvh_sched_fork(p);
+ 
+ 	__sched_fork(clone_flags, p);
+@@ -4931,6 +4937,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 			p->static_prio = NICE_TO_PRIO(0);
+ 
+ 		p->prio = p->normal_prio = p->static_prio;
++		if (!bore)
++			set_load_weight(p, false, p->normal_prio);
+ 
+ 		/*
+ 		 * We don't need the reset flag anymore after the fork. It has
+@@ -4947,7 +4955,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 		p->sched_class = &fair_sched_class;
+ 
+ 	/* Drop the transient weight copied from the parent before seeding PELT. */
+-	set_load_weight(p, false, p->normal_prio);
++	if (bore)
++		set_load_weight(p, false, p->normal_prio);
+ 	init_entity_runnable_average(&p->se);
+ 	trace_android_rvh_finish_prio_fork(p);
+ 
+@@ -7379,7 +7388,8 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ 		else if (rt_prio(oldprio))
+ 			p->rt.timeout = 0;
+ 		else if (!task_has_idle_policy(p))
+-			reweight_task(p, bore_weight_index(p, prio));
++			reweight_task(p, bore_enabled() ? bore_weight_index(p, prio) :
++							  prio - MAX_RT_PRIO);
+ 	}
+ 
+ 	__setscheduler_prio(p, prio);
+@@ -7409,7 +7419,7 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
+ 
+ void set_user_nice(struct task_struct *p, long nice)
+ {
+-	bool queued, running, allowed = false;
++	bool queued, running, bore, allowed = false;
+ 	int old_prio;
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+@@ -7445,10 +7455,14 @@ void set_user_nice(struct task_struct *p, long nice)
+ 	if (running)
+ 		put_prev_task(rq, p);
+ 
++	bore = bore_enabled();
+ 	p->static_prio = NICE_TO_PRIO(nice);
++	if (!bore)
++		set_load_weight(p, true, p->prio);
+ 	old_prio = p->prio;
+ 	p->prio = effective_prio(p);
+-	set_load_weight(p, true, p->prio);
++	if (bore)
++		set_load_weight(p, true, p->prio);
+ 
+ 	if (queued)
+ 		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 6ff854982c0e1c602f7b15cbe7e867ba1043009a..cd9d6c5a878ddaf6bddf0757aa4459769bba2c58 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -972,6 +972,10 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
+ 		u16 penalty = READ_ONCE(ctx->penalty);
+ 
+ 		SEQ_printf(m, "%-45s:%21s\n", "bore.version", "7.0.3");
++		SEQ_printf(m, "%-45s:%21d\n", "bore.enabled", bore_enabled());
++		/* Generation zero is the boot policy. No online writer yet. */
++		SEQ_printf(m, "%-45s:%21u\n", "bore.generation", 0U);
++		SEQ_printf(m, "%-45s:%21u\n", "eevdf.base_slice_ns", fair_base_slice_ns());
+ 		SEQ_printf(m, "%-45s:%21llu\n", "bore.burst_time", READ_ONCE(ctx->burst_time));
+ 		SEQ_printf(m, "%-45s:%21u\n", "bore.penalty", (unsigned int)penalty);
+ 		SEQ_printf(m, "%-45s:%21u\n", "bore.score", (unsigned int)penalty >> 8);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b4fb5950484e89a3a72dc1b42c25ba6b8954a16e..e4306735e512c3883af0fa2e1402fd69be4cad08 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -66,8 +66,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(sched_stat_runtime);
+ /*
+  * Keep the 6.1 tunables, exports and feature bitmap for Android modules.
+  * BORE 7.0.3 (Masahito Suzuki) rounds its 2 ms floor up to whole ticks.
+- * The experimental policy is fixed, independent of the online CPU count.
++ * Plain EEVDF scales a 700 us request with the online CPU count.
+  */
++static unsigned int sysctl_sched_base_slice __read_mostly = EEVDF_PLAIN_SLICE_NS;
+ unsigned int sysctl_sched_latency			= 6000000ULL;
+ EXPORT_SYMBOL_GPL(sysctl_sched_latency);
+ static unsigned int normalized_sysctl_sched_latency	= 6000000ULL;
+@@ -81,7 +82,8 @@ static unsigned int normalized_sysctl_sched_latency	= 6000000ULL;
+  *   SCHED_TUNABLESCALING_LOG - scaled logarithmical, *1+ilog(ncpus)
+  *   SCHED_TUNABLESCALING_LINEAR - scaled linear, *ncpus
+  *
+- * Only the legacy 6.1 tunables use this scaling factor.
++ * sched_init_bore() selects NONE for BORE or LOG for plain EEVDF.
++ * The BORE request size is independent of this scaling factor.
+  */
+ unsigned int sysctl_sched_tunable_scaling = SCHED_TUNABLESCALING_NONE;
+ 
+@@ -261,6 +263,17 @@ static void update_sysctl(void)
+ 	SET_SYSCTL(sched_latency);
+ 	SET_SYSCTL(sched_wakeup_granularity);
+ #undef SET_SYSCTL
++	WRITE_ONCE(sysctl_sched_base_slice, factor * EEVDF_PLAIN_SLICE_NS);
++}
++
++static inline unsigned int fair_request_ns(bool bore)
++{
++	return bore ? BORE_DEFAULT_SLICE_NS : READ_ONCE(sysctl_sched_base_slice);
++}
++
++unsigned int fair_base_slice_ns(void)
++{
++	return fair_request_ns(bore_enabled());
+ }
+ 
+ void __init sched_init_granularity(void)
+@@ -741,7 +754,8 @@ static s64 entity_lag(u64 avruntime, struct sched_entity *se)
+ 
+ 	vlag = avruntime - se->vruntime;
+ 	limit = calc_delta_fair(max_t(u64, 2*eevdf_state(se)->slice, TICK_NSEC), se);
+-	limit >>= 1;
++	if (bore_enabled())
++		limit >>= 1;
+ 
+ 	return clamp(vlag, -limit, limit);
+ }
+@@ -1013,7 +1027,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
+ 		curr = NULL;
+ 
+ 	if (curr && protect_slice(curr) &&
+-	    (!entity_is_task(curr) || !READ_ONCE(bore_ctx(task_of(curr))->futex_waiting)))
++	    (!bore_enabled() || !entity_is_task(curr) ||
++	     !READ_ONCE(bore_ctx(task_of(curr))->futex_waiting)))
+ 		return curr;
+ 
+ 	/* Pick the leftmost entity if it's eligible */
+@@ -1100,10 +1115,10 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 
+ 	/*
+ 	 * For EEVDF the virtual time slope is determined by w_i (iow.
+-	 * nice) while the request time r_i follows the fixed tick multiple.
++	 * nice) while the request time r_i follows the active base slice.
+ 	 */
+ 	if (!eevdf_state(se)->custom_slice)
+-		eevdf_state(se)->slice = EEVDF_DEFAULT_SLICE_NS;
++		eevdf_state(se)->slice = fair_base_slice_ns();
+ 
+ 	/*
+ 	 * EEVDF: vd_i = ve_i + r_i / w_i
+@@ -1129,7 +1144,7 @@ static inline bool do_preempt_short_or_weight(struct cfs_rq *cfs_rq,
+ {
+ 	/* PREEMPT_SHORT or BORE protection level 1 (equal weight qualifies). */
+ 	if (eevdf_state(pse)->slice >= eevdf_state(se)->slice &&
+-	    pse->load.weight < se->load.weight)
++	    (!bore_enabled() || pse->load.weight < se->load.weight))
+ 		return false;
+ 
+ 	if (!entity_eligible(cfs_rq, pse))
+@@ -1287,7 +1302,8 @@ static void update_curr_eevdf(struct cfs_rq *cfs_rq, bool tick)
+ 	if (entity_is_task(curr)) {
+ 		struct task_struct *curtask = task_of(curr);
+ 
+-		update_curr_bore(curtask, delta_exec);
++		if (bore_enabled())
++			update_curr_bore(curtask, delta_exec);
+ 		trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
+ 		cgroup_account_cputime(curtask, delta_exec);
+ 		account_group_exec_runtime(curtask, delta_exec);
+@@ -5255,10 +5271,13 @@ static void
+ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+ 	u64 vslice = 0, vruntime = avg_vruntime(cfs_rq);
++	bool bore = bore_enabled();
+ 	s64 lag = 0;
+ 
+ 	if (!eevdf_state(se)->custom_slice)
+-		eevdf_state(se)->slice = EEVDF_DEFAULT_SLICE_NS;
++		eevdf_state(se)->slice = fair_request_ns(bore);
++	if (!bore)
++		vslice = calc_delta_fair(eevdf_state(se)->slice, se);
+ 
+ 	/*
+ 	 * Due to how V is constructed as the weighted average of entities,
+@@ -5346,10 +5365,14 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 		return;
+ 	}
+ 
+-	/* A futex waiter starts with zero virtual slice. Halve other new
+-	 * requests once, including normal wakes and group wakeups.
++	/*
++	 * Plain EEVDF halves only the initial request. BORE also halves
++	 * wakeups and starts futex waiters with a zero virtual slice.
+ 	 */
+-	if (!entity_is_task(se) || !READ_ONCE(bore_ctx(task_of(se))->futex_waiting)) {
++	if (!bore) {
++		if (flags & ENQUEUE_INITIAL)
++			vslice >>= 1;
++	} else if (!entity_is_task(se) || !READ_ONCE(bore_ctx(task_of(se))->futex_waiting)) {
+ 		vslice = calc_delta_fair(eevdf_state(se)->slice, se);
+ 		if (flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP))
+ 			vslice >>= 1;
+@@ -5360,7 +5383,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	 */
+ 	eevdf_state(se)->deadline = se->vruntime + vslice;
+ 
+-	if (entity_is_task(se) && (flags & ENQUEUE_WAKEUP) &&
++	if (bore && entity_is_task(se) && (flags & ENQUEUE_WAKEUP) &&
+ 	    !eevdf_state(se)->sched_delayed) {
+ 		u64 credit = bore_credit_ns(task_of(se));
+ 
+@@ -5532,15 +5555,28 @@ static void bore_account_sleep(struct cfs_rq *cfs_rq, struct task_struct *p)
+ 	restart_burst_bore(p);
+ }
+ 
+-/* Called only for the current fair task with the rq lock held. */
+-bool fair_prepare_sleep(struct task_struct *p)
++/* The core checks special states before this step only for plain EEVDF. */
++static bool fair_sleep_may_delay(struct task_struct *p, bool bore)
+ {
+ 	struct cfs_rq *cfs_rq = task_cfs_rq(p);
+ 
+-	bore_account_sleep(cfs_rq, p);
++	if (bore)
++		bore_account_sleep(cfs_rq, p);
++	else
++		update_curr(cfs_rq);
+ 	return !entity_eligible(cfs_rq, &p->se);
+ }
+ 
++bool fair_prepare_sleep(struct task_struct *p)
++{
++	return fair_sleep_may_delay(p, true);
++}
++
++bool fair_task_may_delay(struct task_struct *p)
++{
++	return fair_sleep_may_delay(p, false);
++}
++
+ static bool
+ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ {
+@@ -5562,8 +5598,9 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 		update_load_avg(cfs_rq, se, 0);
+ 		se_update_runnable(se);
+ 		update_stats_dequeue_fair(cfs_rq, se, flags);
+-		/* DELAY_ZERO uses the lag at sleep, not the lag at early wake. */
+-		update_entity_lag(cfs_rq, se);
++		/* BORE saves lag here. Plain EEVDF samples at early wake. */
++		if (bore_enabled())
++			update_entity_lag(cfs_rq, se);
+ 		set_entity_delayed(se, true);
+ 		return false;
+ 	}
+@@ -5623,15 +5660,18 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ static void requeue_delayed_entity(struct sched_entity *se, int flags)
+ {
+ 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
++	bool bore = bore_enabled();
+ 
+ 	WARN_ON_ONCE(!se->on_rq);
+ 	update_curr(cfs_rq);
++	if (!bore)
++		update_entity_lag(cfs_rq, se);
+ 	if (eevdf_state(se)->vlag > 0) {
+ 		cfs_rq->nr_running--;
+ 		if (se != cfs_rq->curr)
+ 			__dequeue_entity(cfs_rq, se);
+ 		eevdf_state(se)->vlag = 0;
+-		place_entity(cfs_rq, se, flags | ENQUEUE_WAKEUP);
++		place_entity(cfs_rq, se, bore ? flags | ENQUEUE_WAKEUP : 0);
+ 		if (se != cfs_rq->curr)
+ 			__enqueue_entity(cfs_rq, se);
+ 		cfs_rq->nr_running++;
+@@ -7009,7 +7049,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		util_est_dequeue(&rq->cfs, p);
+ 		util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
+ 		/* Other callers of deactivate_task() skip the core sleep decision. */
+-		if ((flags & DEQUEUE_SLEEP) &&
++		if (bore_enabled() && (flags & DEQUEUE_SLEEP) &&
+ 		    !(flags & (DEQUEUE_DELAYED | DEQUEUE_BORE_ACCOUNTED)))
+ 			bore_account_sleep(task_cfs_rq(p), p);
+ 	}
+@@ -8700,17 +8740,22 @@ static void yield_task_fair(struct rq *rq)
+ 	struct task_struct *curr = rq->curr;
+ 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
+ 	struct sched_entity *se = &curr->se;
++	bool bore = bore_enabled();
+ 
++	if (!bore) {
++		if (unlikely(rq->nr_running == 1))
++			return;
++		clear_buddies(cfs_rq, se);
++	}
+ 	update_rq_clock(rq);
+-	/*
+-	 * Update run-time statistics of the 'current'.
+-	 */
+ 	update_curr(cfs_rq);
+-	restart_burst_rescale_deadline_bore(curr);
+-	if (unlikely(rq->nr_running == 1))
+-		return;
++	if (bore) {
++		restart_burst_rescale_deadline_bore(curr);
++		if (unlikely(rq->nr_running == 1))
++			return;
++		clear_buddies(cfs_rq, se);
++	}
+ 
+-	clear_buddies(cfs_rq, se);
+ 	/*
+ 	 * Tell update_rq_clock() that we've just updated,
+ 	 * so we don't do microscopic update in schedule()
+@@ -12791,8 +12836,10 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
+ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+ {
+ 	attach_task_cfs_rq(p);
+-	reset_task_bore(p);
+-	reweight_task(p, effective_prio_bore(p));
++	if (bore_enabled()) {
++		reset_task_bore(p);
++		reweight_task(p, effective_prio_bore(p));
++	}
+ 
+ 	if (task_on_rq_queued(p)) {
+ 		/*
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 694723c1a3b289a9beba658e95fc821700121bea..bb3ff5b03fa8159e0d71f88868760134b7b28986 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -768,8 +768,16 @@ struct dl_rq {
+ };
+ 
+ /* Keep the GKI layout of sched_entity, cfs_rq and the enclosing rq. */
++extern int sched_bore_mode;
++static inline bool bore_enabled(void)
++{
++	return READ_ONCE(sched_bore_mode) != 0;
++}
++
+ #define BORE_TICK_NS		(NSEC_PER_SEC / HZ)
+-#define EEVDF_DEFAULT_SLICE_NS	(DIV_ROUND_UP(2000000ULL, BORE_TICK_NS) * BORE_TICK_NS)
++#define BORE_DEFAULT_SLICE_NS	(DIV_ROUND_UP(2000000ULL, BORE_TICK_NS) * BORE_TICK_NS)
++#define EEVDF_PLAIN_SLICE_NS	700000ULL
++#define EEVDF_DEFAULT_SLICE_NS	(bore_enabled() ? BORE_DEFAULT_SLICE_NS : EEVDF_PLAIN_SLICE_NS)
+ 
+ struct eevdf_entity {
+ #ifdef CONFIG_SMP
+@@ -2370,6 +2378,8 @@ static inline bool task_delayed(const struct task_struct *p)
+ /* Build-time isolation of task and group delay, never a runtime knob. */
+ #define EEVDF_DELAY_DEQUEUE	1
+ 
++unsigned int fair_base_slice_ns(void);
++bool fair_task_may_delay(struct task_struct *p);
+ bool fair_prepare_sleep(struct task_struct *p);
+ void finish_delayed_task_fair(struct rq *rq, struct task_struct *p);
+ #ifdef CONFIG_SMP
+@@ -2672,6 +2682,7 @@ extern void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags);
+ 
+ extern const_debug unsigned int sysctl_sched_nr_migrate;
+ extern const_debug unsigned int sysctl_sched_migration_cost;
++extern unsigned int sysctl_sched_tunable_scaling;
+ 
+ #ifdef CONFIG_SCHED_DEBUG
+ extern unsigned int sysctl_sched_latency;
+@@ -2681,8 +2692,6 @@ extern unsigned int sysctl_sched_wakeup_granularity;
+ extern int sysctl_resched_latency_warn_ms;
+ extern int sysctl_resched_latency_warn_once;
+ 
+-extern unsigned int sysctl_sched_tunable_scaling;
+-
+ extern unsigned int sysctl_numa_balancing_scan_delay;
+ extern unsigned int sysctl_numa_balancing_scan_period_min;
+ extern unsigned int sysctl_numa_balancing_scan_period_max;

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 image=$(realpath "$1")
-engine=${2:?expected cfs, eevdf, eevdf-nodefer or bore703}
+engine=${2:?expected cfs, eevdf, eevdf-nodefer, bore703, bore703-on or bore703-off}
 log=$(realpath -m "$3")
 cpus=${4:-4}
 source_dir=$(cd "$(dirname "$0")" && pwd -P)
@@ -11,10 +11,12 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/root"/{dev,proc,sys,cg}
 options=()
 bore_options=()
-if [[ "$engine" == bore703 ]]; then
-    engine=eevdf
-    bore_options+=(-DTEST_BORE)
-fi
+boot_mode=
+case "$engine" in
+    bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
+    bore703-on)  engine=eevdf; bore_options+=(-DTEST_BORE_ON); boot_mode=1 ;;
+    bore703-off) engine=eevdf; bore_options+=(-DTEST_BORE_OFF); boot_mode=0 ;;
+esac
 loglevel=5
 case "${HOUJI_CFS:-baseline}" in
     tmpfs|trace|paired) options+=(-DTEST_TMPFS); loglevel=6 ;;
@@ -36,7 +38,7 @@ timeout --kill-after=10s 240s qemu-system-aarch64 \
     -machine virt,gic-version=3 -cpu cortex-a57 -accel tcg,thread=multi \
     -smp "$cpus" -m 2048 -nodefaults -nic none -no-reboot -display none -monitor none -serial stdio \
     -kernel "$image" -initrd "$tmp/initrd.gz" \
-    -append "earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=$loglevel panic=1 rdinit=/init" \
+    -append "earlycon=pl011,mmio32,0x09000000 console=ttyAMA0,115200n8 loglevel=$loglevel panic=1 rdinit=/init${boot_mode:+ sched_bore=$boot_mode}" \
     > "$log" 2>&1 || rc=$?
 tail -110 "$log"
 if (( rc != 0 )) || grep -Eq 'Kernel panic|BUG:|Oops:|WARNING: CPU:|SCHED_SMOKE_FAIL|Unable to handle kernel|soft lockup|rcu.*stall|KASAN:|UBSAN:' "$log"; then
@@ -48,10 +50,22 @@ grep -Eq "^SCHED_SMOKE_ENGINE=$engine[[:space:]]*$" "$log"
 grep -Fq 'SCHED_SMOKE_REMOTE_UPDATES=128' "$log"
 grep -Fq 'SCHED_SMOKE_WORKERS=12' "$log"
 grep -Fq 'SCHED_SMOKE_PASS' "$log"
+if [[ -n "$boot_mode" ]]; then
+    grep -Eq "^BORE_BOOT enabled=$boot_mode generation=0 sysctl_mode=0444 delay_dequeue=1 base_slice_ns=[1-9][0-9]*[[:space:]]*$" "$log"
+fi
 if (( ${#bore_options[@]} )); then
     grep -Eq '^SCHED_SMOKE_BORE=7\.0\.3[[:space:]]*$' "$log"
+fi
+if [[ "$boot_mode" == 0 ]]; then
+    grep -Eq '^BORE_OFF nice=0 cpu_ns=[0-9]+ burst_ns=0 penalty_q8=0 score=0 weight=1048576[[:space:]]*$' "$log"
+    grep -Eq '^BORE_OFF nice=5 cpu_ns=[0-9]+ burst_ns=0 penalty_q8=0 score=0 weight=343040[[:space:]]*$' "$log"
+    grep -Fq 'BORE_OFF_NICE0_NICE5_PASS' "$log"
+elif (( ${#bore_options[@]} )); then
     grep -Fq 'BORE_ACTIVE burst_ns=' "$log"
     grep -Fq 'BORE_FUTEX_WAIT_WAKE_EAGAIN_PASS' "$log"
+    grep -Fq 'BORE_FUTEX_PRIVATE_EINTR_TIMEOUT_EAGAIN_TIMER_PASS' "$log"
+    grep -Fq 'BORE_NICE19_IDLE_OTHER_SLEEP_PASS' "$log"
+    grep -Fq 'BORE_WAKE sleeps=' "$log"
 fi
 if (( ${#options[@]} )); then
     grep -Fq 'TMPFS_XATTR_ACL_PASS' "$log"
