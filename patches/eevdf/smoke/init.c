@@ -420,6 +420,11 @@ static void exercise_sleepers(int n)
 #include "live_hotplug.h"
 #endif
 
+#ifdef TEST_BORE_CROSS
+#include "live_cross.h"
+#include "live_long.h"
+#endif
+
 int main(void)
 {
 	int i, j, n, fd, status;
@@ -494,6 +499,11 @@ int main(void)
 #endif
 #ifdef TEST_HOTPLUG
 	test_hotplug(n);
+#endif
+#ifdef TEST_BORE_CROSS
+	test_live_cross(n);
+	test_live_long(n);
+	check(live_verify_ctl(n, 1022), "BORE cross final mode");
 #endif
 	puts("SCHED_SMOKE_GROUP_READY");
 	for (i = 0; i < 12; i++) {

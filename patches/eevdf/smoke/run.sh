@@ -17,7 +17,9 @@ stress=0
 groups_test=0
 timing_test=0
 hotplug=0
+cross_test=0
 case "$engine" in
+    bore703-cross) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_HOTPLUG -DTEST_BORE_CROSS); live=1; hotplug=1; cross_test=1 ;;
     bore703-hotplug-off) engine=eevdf; bore_options+=(-DTEST_BORE_OFF -DTEST_HOTPLUG); boot_mode=0; hotplug=1 ;;
     bore703-hotplug-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_HOTPLUG); live=1; hotplug=1 ;;
     bore703-timing) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_TIMING); live=1; timing_test=1 ;;
@@ -79,6 +81,11 @@ if (( hotplug )); then
         echo "::error::CPU hotplug or base slice scaling check failed"
         exit 1
     }
+fi
+if (( cross_test )); then
+    [[ "$cpus" == 4 && $(grep -c '^BORE_CROSS round=' "$log") -eq 16 ]]
+    grep -Eq '^BORE_CROSS_PASS rounds=16 generation=22 online=4 overlaps=[0-9]+[[:space:]]*$' "$log"
+    grep -Eq '^BORE_LIVE_LONG_PASS transitions=1000 writers=2 writes=2000 waiter_checks=1000 busy_checks=1000 overlaps=[0-9]+ avail_before_kb=[0-9]+ avail_after_kb=[0-9]+ generation=1022[[:space:]]*$' "$log"
 fi
 if (( timing_test )); then
     cases=3

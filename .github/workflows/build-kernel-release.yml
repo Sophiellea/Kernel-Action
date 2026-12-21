@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU hotplug' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
+run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU cross' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       qemu_only:
-        description: '复用纯 ACK 50749281732 与 50751832670 对比四核 QEMU CPU3 下线与恢复'
+        description: '复用纯 ACK 50751832670，验证四核 QEMU 并发切换和 CPU3 热插拔'
         type: boolean
         default: false
       scheduler:
@@ -49,7 +49,7 @@ on:
         type: string
 
 jobs:
-  qemu-hotplug:
+  qemu-cross:
     if: inputs.qemu_only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,7 +59,7 @@ jobs:
     steps:
       - name: Validate experiment scope
         env:
-          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-hotplug' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
+          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-cross' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
         run: test "$VALID" = true
       - uses: actions/checkout@v7
         with:
@@ -73,43 +73,30 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir checks
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50749281732" |
-            jq -e 'select(.id == 50749281732 and .run_attempt == 1 and
-              .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
-              .path == ".github/workflows/build-kernel-release.yml" and
-              .head_branch == "ci/android14-6.1.195-bore703-mode" and
-              .head_sha == "2f90f9c4bb52e928556a935d0614eb63b0f6f906") |
-              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source-off.json
-          gh run download 50749281732 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-mode-1 -D source-off
-          echo '0f6fd8997fd5cd63d0e1906099f6050b934a5950b6eb981b95a415d943cdd066  source-off/Image' | sha256sum --strict -c -
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/50751832670" |
             jq -e 'select(.id == 50751832670 and .run_attempt == 1 and
               .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
               .path == ".github/workflows/build-kernel-release.yml" and
               .head_branch == "ci/android14-6.1.195-bore703-live" and
               .head_sha == "bc704f89397a8aee8b0accfd38846c3b02ffe2d1") |
-              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source-live.json
-          gh run download 50751832670 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-live-1 -D source-live
-          echo 'f87125494b45b5fff5b4a581cec4a225f23d5e822f3f9e22dba768522c38ab2d  source-live/Image' | sha256sum --strict -c -
+              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source.json
+          gh run download 50751832670 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-live-1 -D source
+          echo 'f87125494b45b5fff5b4a581cec4a225f23d5e822f3f9e22dba768522c38ab2d  source/Image' | sha256sum --strict -c -
           echo 'b4b1ed6139a75f8d3f390e416e5a21511fd5fbae007adfa24a3afd54deb35d2e  patches/eevdf/bore703/0006-sched-bore-7.0.3.patch' | sha256sum --strict -c -
           echo 'c5f914ef745ee0f6a263e772c8db2f8a5473900ff72b09353e84e9238aa21f2e  patches/eevdf/bore703/0007-sched-bore-boot-mode.patch' | sha256sum --strict -c -
           echo '1bb30f297f1130ec66215f49c32052b5aef837ddc54913d4398d20d763374a6f  patches/eevdf/bore703/0008-sched-bore-live.patch' | sha256sum --strict -c -
-          sha256sum source-off/Image source-live/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_hotplug.h,run.sh} > checks/sha256.txt
+          sha256sum source/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_hotplug.h,live_cross.h,live_long.h,run.sh} > checks/sha256.txt
           echo "$GITHUB_SHA" > checks/commit.txt
-      - name: Exercise CPU3 offline and online on both 4-vCPU Images
+      - name: Exercise concurrent hotplug and 1000 BORE transitions on four vCPUs
         run: |
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-          rc=0
-          for mode in off live; do
-            bash patches/eevdf/smoke/run.sh "source-$mode/Image" "bore703-hotplug-$mode" "$GITHUB_WORKSPACE/checks/serial-$mode-4.log" 4 || rc=1
-          done
-          exit "$rc"
+          bash patches/eevdf/smoke/run.sh source/Image bore703-cross "$GITHUB_WORKSPACE/checks/serial-live-4.log" 4
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: checks-hotplug-${{ github.run_id }}-${{ github.run_attempt }}
+          name: checks-cross-${{ github.run_id }}-${{ github.run_attempt }}
           path: checks/
           if-no-files-found: error
 
