@@ -154,6 +154,10 @@ static long long cpu_ns(void)
 }
 #endif
 
+#ifdef TEST_WAKE_SAMPLE
+#include "live_wake.h"
+#endif
+
 #ifdef TEST_BORE_OFF
 static int bore_off_worker(void)
 {
@@ -452,6 +456,9 @@ int main(void)
 
 #ifdef EXPECT_BORE
 	unsigned long long base_slice = check_bore_boot(n);
+#endif
+#ifdef TEST_WAKE_SAMPLE
+	test_wake_sample(n);
 #endif
 #ifdef TEST_BORE_LIVE
 	test_live_switch(n);

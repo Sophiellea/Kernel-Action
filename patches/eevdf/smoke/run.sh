@@ -14,7 +14,10 @@ bore_options=()
 boot_mode=
 live=0
 stress=0
+wake_sample=0
 case "$engine" in
+    wake-b) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_WAKE_SAMPLE); wake_sample=1 ;;
+    wake-r) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_WAKE_SAMPLE); wake_sample=1; live=1 ;;
     bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
     bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
     bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
@@ -61,6 +64,12 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( wake_sample )); then
+    [[ $(grep -c '^BORE_SAMPLE_SLEEP ' "$log") == 3 ]]
+    [[ $(grep -c '^BORE_SAMPLE_WAKE ' "$log") == 3 ]]
+    grep -Fq "BORE_SAMPLE_PASS cpus=$cpus rounds=3" "$log"
+    if grep -Eq 'BORE_SAMPLE.*FAIL' "$log"; then exit 1; fi
 fi
 if (( stress )); then
     migrations=0
