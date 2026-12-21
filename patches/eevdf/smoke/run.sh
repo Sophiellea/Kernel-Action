@@ -70,6 +70,8 @@ if (( live )); then
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
 fi
 if (( attr )); then
+    [[ $(grep -c '^SCHED_DL_PASS ' "$log") == $((attr * 2)) ]]
+    if grep -Fq SCHED_DL_FAIL "$log"; then exit 1; fi
     [[ $(grep -c '^SCHED_ATTR_PASS ' "$log") == "$attr" ]]
     [[ $(grep -c '^SCHED_ATTR_RESET ' "$log") == "$attr" ]]
     [[ $(grep -c '^SCHED_ATTR ' "$log") == $((attr * 7)) ]]

@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU attr' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
+run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU DL to fair' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -49,7 +49,7 @@ on:
         type: string
 
 jobs:
-  qemu-attr:
+  qemu-dl:
     if: inputs.qemu_only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,7 +59,7 @@ jobs:
     steps:
       - name: Validate experiment scope
         env:
-          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-attr' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
+          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-dl' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
         run: test "$VALID" = true
       - uses: actions/checkout@v7
         with:
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: checks-attr-${{ github.run_id }}-${{ github.run_attempt }}
+          name: checks-dl-${{ github.run_id }}-${{ github.run_attempt }}
           path: checks/
           if-no-files-found: error
 

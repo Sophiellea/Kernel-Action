@@ -171,6 +171,121 @@ static int attr_worker(const struct attr_mode *m, struct attr_results *r)
 	return 0;
 }
 
+/* Isolated QEMU workers only. Keep full affinity for DL admission. */
+#define TEST_DL_POLICY 6U
+
+static int dl_roundtrip(pid_t target)
+{
+	struct attr_abi d = {
+		.size = sizeof(d), .policy = TEST_DL_POLICY,
+		.runtime = 2000000, .deadline = 12000000, .period = 20000000
+	};
+	struct attr_abi f = { .size = sizeof(f), .policy = SCHED_OTHER, .nice = 5 };
+	struct attr_abi got;
+
+	if (syscall(SYS_sched_setattr, target, &d, 0))
+		return 171;
+	memset(&got, 0xa5, sizeof(got));
+	if (syscall(SYS_sched_getattr, target, &got, sizeof(got), 0) ||
+	    got.size != sizeof(got) || got.policy != d.policy || got.flags ||
+	    got.priority || got.runtime != d.runtime || got.deadline != d.deadline ||
+	    got.period != d.period || sched_getscheduler(target) != (int)d.policy)
+		return 172;
+	if (syscall(SYS_sched_setattr, target, &f, 0))
+		return 173;
+	return 0;
+}
+
+static int dl_fair_state(const struct attr_mode *m)
+{
+	struct attr_sample s;
+	unsigned long long weight = 0;
+	char line[256];
+	FILE *fp;
+
+	if (!attr_observe(m, 5, 0, &s))
+		return 174;
+	fp = fopen("/proc/self/sched", "r");
+	if (!fp)
+		return 175;
+	while (fgets(line, sizeof(line), fp))
+		if (sscanf(line, "se.load.weight : %llu", &weight) == 1)
+			break;
+	fclose(fp);
+	if (weight != (335ULL << 10))
+		return 176;
+	if (usleep(3000) || !attr_observe(m, 5, 0, &s))
+		return 177;
+	return 0;
+}
+
+static int dl_sleeping(pid_t pid)
+{
+	char path[64], line[256], state = '?';
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	fp = fopen(path, "r");
+	if (!fp)
+		return 0;
+	while (fgets(line, sizeof(line), fp))
+		if (sscanf(line, "State: %c", &state) == 1)
+			break;
+	fclose(fp);
+	return state == 'S';
+}
+
+static void test_dl_return(const struct attr_mode *m, int remote)
+{
+	int gate[2], ready[2], rc = 0;
+	char c;
+	pid_t child;
+
+	check(!pipe(gate) && !pipe(ready), "SCHED_DL_FAIL pipe");
+	child = fork();
+	check(child >= 0, "SCHED_DL_FAIL fork");
+	if (!child) {
+		alarm(8);
+		close(gate[1]);
+		close(ready[0]);
+		if (remote) {
+			if (write(ready[1], "r", 1) != 1 || read(gate[0], &c, 1) != 1)
+				_exit(178);
+		} else {
+			rc = dl_roundtrip(0);
+		}
+		if (!rc)
+			rc = dl_fair_state(m);
+		if (rc)
+			printf("SCHED_DL_FAIL child=%d remote=%d errno=%d\n", rc, remote, errno);
+		_exit(rc);
+	}
+	close(gate[0]);
+	close(ready[1]);
+	if (remote) {
+		if (read(ready[0], &c, 1) != 1)
+			rc = 179;
+		for (int i = 0; !rc && i < 200 && !dl_sleeping(child); i++)
+			usleep(1000);
+		if (!rc && !dl_sleeping(child))
+			rc = 180;
+		if (!rc)
+			rc = dl_roundtrip(child);
+		if (!rc && !dl_sleeping(child))
+			rc = 181;
+		if (!rc && write(gate[1], "g", 1) != 1)
+			rc = 182;
+		if (rc)
+			printf("SCHED_DL_FAIL parent=%d errno=%d\n", rc, errno);
+	}
+	close(ready[0]);
+	close(gate[1]);
+	check(attr_join(child) && !rc, "SCHED_DL_FAIL exit");
+	printf("SCHED_DL_PASS gen=%u on=%u remote=%d runtime_ns=2000000 "
+	       "deadline_ns=12000000 period_ns=20000000 nice=5 weight=343040 "
+	       "slice_ns=%llu delay=1\n", m->gen, m->on, remote, m->slice);
+}
+
 static void test_attr(int cpus, unsigned int gen, int on)
 {
 	struct attr_mode mode = { .gen = gen, .on = (unsigned int)on };
@@ -185,6 +300,8 @@ static void test_attr(int cpus, unsigned int gen, int on)
 		factor++;
 	/* ACK arm64 CONFIG_HZ=250. BORE rounds 2 ms up to one tick. */
 	mode.slice = on ? 4000000ULL : 700000ULL * factor;
+	test_dl_return(&mode, 0);
+	test_dl_return(&mode, 1);
 	r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS,
 		 -1, 0);
 	check(r != MAP_FAILED, "SCHED_ATTR_FAIL shared");
