@@ -407,6 +407,10 @@ static void exercise_sleepers(int n)
 	puts("SCHED_SMOKE_REMOTE_UPDATES=128");
 }
 
+#ifdef TEST_BORE_TIMING
+#include "live_timing.h"
+#endif
+
 #ifdef TEST_BORE_GROUPS
 #include "live_groups.h"
 #include "live_queue.h"
@@ -479,6 +483,10 @@ int main(void)
 	test_live_groups(n);
 	test_live_queue(n);
 	check(live_verify_ctl(n, 30), "BORE group and queue final mode");
+#endif
+#ifdef TEST_BORE_TIMING
+	test_live_timing(n);
+	check(live_verify_ctl(n, n == 1 ? 14 : 26), "BORE timing final mode");
 #endif
 	puts("SCHED_SMOKE_GROUP_READY");
 	for (i = 0; i < 12; i++) {
