@@ -19,7 +19,7 @@ patches=(
     0005-sched-android-stopper-drain.patch
 )
 case "${2:-eevdf}" in
-    eevdf|bore703|bore703-mode) delay=1 ;;
+    eevdf|bore703|bore703-mode|bore703-live) delay=1 ;;
     eevdf-nodefer) patches+=(diagnostic/disable-delay.patch); delay=0 ;;
     *) echo "::error::unknown EEVDF variant" >&2; exit 1 ;;
 esac
@@ -40,7 +40,7 @@ grep -Eq "^#define EEVDF_DELAY_DEQUEUE[[:space:]]+$delay$" kernel/sched/sched.h
 git diff --check -- include/linux/sched.h include/linux/sched/task.h kernel/fork.c kernel/sched
 
 # Opt in only after the complete, unmodified EEVDF series has been checked.
-if [[ ${2:-eevdf} == bore703 || ${2:-eevdf} == bore703-mode ]]; then
+if [[ ${2:-eevdf} == bore703 || ${2:-eevdf} == bore703-mode || ${2:-eevdf} == bore703-live ]]; then
     patch="$series/bore703/0006-sched-bore-7.0.3.patch"
     echo "Checking BORE 7.0.3 on EEVDF 0001-0005"
     sha256sum "$patch"
@@ -57,7 +57,7 @@ if [[ ${2:-eevdf} == bore703 || ${2:-eevdf} == bore703-mode ]]; then
     grep -Eq '^#define EEVDF_DELAY_DEQUEUE[[:space:]]+1$' kernel/sched/sched.h
     test -s kernel/sched/bore.c
     git diff --check -- include/linux/sched/task.h kernel/fork.c kernel/futex/waitwake.c kernel/sched
-    if [[ "$2" == bore703-mode ]]; then
+    if [[ "$2" == bore703-mode || "$2" == bore703-live ]]; then
         patch="$series/bore703/0007-sched-bore-boot-mode.patch"
         echo "Checking boot-only BORE mode selection on 0001-0006"
         sha256sum "$patch"
@@ -71,7 +71,23 @@ if [[ ${2:-eevdf} == bore703 || ${2:-eevdf} == bore703-mode ]]; then
         grep -Fq 'fair_request_ns(bore)' kernel/sched/fair.c
         grep -Eq '^#define EEVDF_DELAY_DEQUEUE[[:space:]]+1$' kernel/sched/sched.h
         git diff --check -- kernel/sched
-        echo "BORE_VERSION=7.0.3 BORE_BOOT_MODE=1 BORE_LIVE_SWITCH=0 EEVDF_DELAY_DEQUEUE=1"
+        if [[ "$2" == bore703-live ]]; then
+            patch="$series/bore703/0008-sched-bore-live.patch"
+            echo "Checking experimental BORE mode transitions on 0001-0007"
+            sha256sum "$patch"
+            git apply --verbose --check --whitespace=error-all "$patch"
+            git apply --whitespace=error-all "$patch"
+            grep -Fq 'bore_switch_rq(rq, epoch);' kernel/sched/bore.c
+            grep -Fq 'bore_sync_new(p, bore_rq_epoch(rq));' kernel/sched/core.c
+            grep -Fq 'bore_sync_entity(rq, p);' kernel/sched/fair.c
+            grep -Fq 'bore_futex_active(task_of(curr))' kernel/sched/fair.c
+            grep -Fq 'finish_delayed_before_stop(rq);' kernel/sched/core.c
+            grep -Eq '^#define EEVDF_DELAY_DEQUEUE[[:space:]]+1$' kernel/sched/sched.h
+            git diff --check -- include/linux/sched/task.h kernel/fork.c kernel/sched
+            echo "BORE_VERSION=7.0.3 BORE_LIVE_SWITCH=1 EEVDF_DELAY_DEQUEUE=1"
+        else
+            echo "BORE_VERSION=7.0.3 BORE_BOOT_MODE=1 BORE_LIVE_SWITCH=0 EEVDF_DELAY_DEQUEUE=1"
+        fi
     else
         echo "BORE_VERSION=7.0.3 BORE_FIXED=1 EEVDF_DELAY_DEQUEUE=1"
     fi

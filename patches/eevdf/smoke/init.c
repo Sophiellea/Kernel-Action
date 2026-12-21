@@ -51,6 +51,10 @@ static void check(int ok, const char *msg)
 	}
 }
 
+#ifdef TEST_BORE_LIVE
+#include "live_switch.h"
+#endif
+
 #if defined(TEST_BORE) || defined(TEST_BORE_OFF)
 struct bore_sample {
 	unsigned long long burst, weight, base_slice;
@@ -444,6 +448,9 @@ int main(void)
 
 #ifdef EXPECT_BORE
 	unsigned long long base_slice = check_bore_boot(n);
+#endif
+#ifdef TEST_BORE_LIVE
+	test_live_switch(n);
 #endif
 #ifdef TEST_BORE_OFF
 	test_bore_off();

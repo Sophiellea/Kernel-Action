@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 image=$(realpath "$1")
-engine=${2:?expected cfs, eevdf, eevdf-nodefer, bore703, bore703-on or bore703-off}
+engine=${2:?specify the scheduler variant}
 log=$(realpath -m "$3")
 cpus=${4:-4}
 source_dir=$(cd "$(dirname "$0")" && pwd -P)
@@ -12,12 +12,15 @@ mkdir -p "$tmp/root"/{dev,proc,sys,cg}
 options=()
 bore_options=()
 boot_mode=
+live=0
 case "$engine" in
+    bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
     bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
     bore703-on)  engine=eevdf; bore_options+=(-DTEST_BORE_ON); boot_mode=1 ;;
     bore703-off) engine=eevdf; bore_options+=(-DTEST_BORE_OFF); boot_mode=0 ;;
 esac
 loglevel=5
+if (( live )); then loglevel=7; fi
 case "${HOUJI_CFS:-baseline}" in
     tmpfs|trace|paired) options+=(-DTEST_TMPFS); loglevel=6 ;;
 esac
@@ -50,6 +53,13 @@ grep -Eq "^SCHED_SMOKE_ENGINE=$engine[[:space:]]*$" "$log"
 grep -Fq 'SCHED_SMOKE_REMOTE_UPDATES=128' "$log"
 grep -Fq 'SCHED_SMOKE_WORKERS=12' "$log"
 grep -Fq 'SCHED_SMOKE_PASS' "$log"
+if (( live )); then
+    grep -Fq 'BORE_LIVE_INPUTS_PASS rejected=7 mode=0644' "$log"
+    grep -Fq 'BORE_LIVE gen=0 enabled=1' "$log"
+    grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
+    grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
+    grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
 if [[ -n "$boot_mode" ]]; then
     grep -Eq "^BORE_BOOT enabled=$boot_mode generation=0 sysctl_mode=0444 delay_dequeue=1 base_slice_ns=[1-9][0-9]*[[:space:]]*$" "$log"
 fi

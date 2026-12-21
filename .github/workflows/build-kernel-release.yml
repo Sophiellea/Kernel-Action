@@ -11,13 +11,14 @@ on:
   workflow_dispatch:
     inputs:
       scheduler:
-        description: '纯 ACK 对照、固定 BORE 7.0.3 或双启动模式验证'
+        description: '纯 ACK 对照、固定 BORE 7.0.3、双启动模式或在线切换实验'
         required: true
         type: choice
         default: eevdf
         options:
           - bore703
           - bore703-mode
+          - bore703-live
           - eevdf
           - eevdf-nodefer
           - cfs
@@ -72,7 +73,7 @@ jobs:
             exit 1
           fi
           [[ "$ACK_ONLY" == true && "$PATCH_ONLY" == false && "$HOUJI_CFS" == baseline ]]
-          [[ "$SCHEDULER" == bore703-mode || "$SCHEDULER" == bore703 || "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
+          [[ "$SCHEDULER" == bore703-live || "$SCHEDULER" == bore703-mode || "$SCHEDULER" == bore703 || "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
           case "$HOUJI_CFS" in
             baseline) ;;
@@ -527,6 +528,8 @@ jobs:
               for mode in off on; do
                 bash "$smoke" "$image" "bore703-$mode" "$GITHUB_WORKSPACE/checks/serial-$mode-$cpus.log" "$cpus" || rc=1
               done
+            elif [[ "$SCHEDULER" == bore703-live ]]; then
+              bash "$smoke" "$image" "$SCHEDULER" "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus" || rc=1
             else
               bash "$smoke" "$image" "$SCHEDULER" "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus"
             fi
