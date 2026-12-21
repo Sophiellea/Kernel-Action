@@ -52,6 +52,9 @@ if (( ${#bore_options[@]} )); then
     grep -Eq '^SCHED_SMOKE_BORE=7\.0\.3[[:space:]]*$' "$log"
     grep -Fq 'BORE_ACTIVE burst_ns=' "$log"
     grep -Fq 'BORE_FUTEX_WAIT_WAKE_EAGAIN_PASS' "$log"
+    grep -Fq 'BORE_FUTEX_PRIVATE_EINTR_TIMEOUT_EAGAIN_TIMER_PASS' "$log"
+    grep -Fq 'BORE_NICE19_IDLE_OTHER_SLEEP_PASS' "$log"
+    grep -Fq 'BORE_WAKE sleeps=' "$log"
 fi
 if (( ${#options[@]} )); then
     grep -Fq 'TMPFS_XATTR_ACL_PASS' "$log"

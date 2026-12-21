@@ -79,6 +79,8 @@ static int read_bore(const char *path, struct bore_sample *s)
 	       s->score <= 39 && s->penalty <= 10239 && s->waiting <= 1;
 }
 
+#include "bore_wait_extra.h"
+
 static long long cpu_ns(void)
 {
 	struct timespec t;
@@ -127,7 +129,7 @@ static int bore_worker(int *word)
 		    s.weight == (weights[s.score < 19 ? s.score : 19] << 10)) {
 			printf("BORE_ACTIVE burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
 			       s.burst, s.penalty, s.score, s.weight);
-			return 0;
+			return bore_nice_and_sleep(s, weights);
 		}
 	}
 	printf("BORE_MISMATCH burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
@@ -325,6 +327,7 @@ int main(void)
 
 #ifdef TEST_BORE
 	test_bore();
+	test_bore_wait_extra();
 #endif
 	check(mount("none", "/cg", "cgroup2", 0, NULL) == 0, "mount cpu cgroup");
 	write_file("/cg/cgroup.subtree_control", "+cpu");

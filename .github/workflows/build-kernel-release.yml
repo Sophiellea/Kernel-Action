@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
+run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU wait' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -10,6 +10,10 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      qemu_only:
+        description: '仅复用 50729118654 的固定 ACK Image 运行等待与调权回归'
+        type: boolean
+        default: false
       scheduler:
         description: '纯 ACK 对照或固定启用 BORE 7.0.3'
         required: true
@@ -43,7 +47,61 @@ on:
         type: string
 
 jobs:
+  qemu-wait:
+    if: inputs.qemu_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Validate experiment scope
+        env:
+          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-wait' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703' && inputs.houji_cfs == 'baseline' }}
+        run: test "$VALID" = true
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: patches/eevdf
+      - name: Verify the pinned pure ACK Image and test sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir checks
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50729118654" |
+            jq -e 'select(.id == 50729118654 and .run_attempt == 1 and
+              .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/build-kernel-release.yml" and
+              .head_branch == "ci/android14-6.1.195-bore703" and
+              .head_sha == "c47f4b509680dd2d281a9fbaf4702e9ef2c62c19") |
+              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source.json
+          gh run download 50729118654 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-1 -D source
+          echo '4f2796bec27eb6ea36aa3fa4f376b67e1a7f803cfc2920344c6b182cd1600a89  source/Image' | sha256sum --strict -c -
+          echo 'b4b1ed6139a75f8d3f390e416e5a21511fd5fbae007adfa24a3afd54deb35d2e  patches/eevdf/bore703/0006-sched-bore-7.0.3.patch' | sha256sum --strict -c -
+          sha256sum source/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,run.sh} > checks/sha256.txt
+          echo "$GITHUB_SHA" > checks/commit.txt
+      - name: Exercise 1 and 4 vCPUs
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+          rc=0
+          for cpus in 1 4; do
+            bash patches/eevdf/smoke/run.sh source/Image bore703 "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus" || rc=1
+          done
+          exit "$rc"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: checks-wait-${{ github.run_id }}-${{ github.run_attempt }}
+          path: checks/
+          if-no-files-found: error
+
   build-kernel:
+    if: ${{ !inputs.qemu_only }}
     runs-on: ubuntu-24.04
     env:
       KBUILD_BUILD_USER: "DawnFz"
