@@ -19,7 +19,7 @@ patches=(
     0005-sched-android-stopper-drain.patch
 )
 case "${2:-eevdf}" in
-    eevdf) delay=1 ;;
+    eevdf|bore703) delay=1 ;;
     eevdf-nodefer) patches+=(diagnostic/disable-delay.patch); delay=0 ;;
     *) echo "::error::unknown EEVDF variant" >&2; exit 1 ;;
 esac
@@ -38,3 +38,24 @@ grep -Fq 'finish_delayed_before_stop(rq);' kernel/sched/core.c
 grep -Fq 'block_task_eevdf(rq, prev, prev_state);' kernel/sched/core.c
 grep -Eq "^#define EEVDF_DELAY_DEQUEUE[[:space:]]+$delay$" kernel/sched/sched.h
 git diff --check -- include/linux/sched.h include/linux/sched/task.h kernel/fork.c kernel/sched
+
+# Opt in only after the complete, unmodified EEVDF series has been checked.
+if [[ ${2:-eevdf} == bore703 ]]; then
+    patch="$series/bore703/0006-sched-bore-7.0.3.patch"
+    echo "Checking BORE 7.0.3 on EEVDF 0001-0005"
+    sha256sum "$patch"
+    git apply --verbose --check --whitespace=error-all "$patch"
+    git apply --whitespace=error-all "$patch"
+    grep -Fq 'obj-y += bore.o' kernel/sched/Makefile
+    grep -Fq 'sched_init_bore();' kernel/sched/core.c
+    grep -Fq 'finish_delayed_before_stop(rq);' kernel/sched/core.c
+    grep -Fq 'task_fork_bore(p, current, clone_flags, p->start_time);' kernel/fork.c
+    grep -Fq 'sched_bore_futex_wait(false);' kernel/futex/waitwake.c
+    grep -Fq 'update_curr_bore(curtask, delta_exec);' kernel/sched/fair.c
+    grep -Fq 'requeue_delayed_entity(se, flags);' kernel/sched/fair.c
+    grep -Fq '"bore.version", "7.0.3"' kernel/sched/debug.c
+    grep -Eq '^#define EEVDF_DELAY_DEQUEUE[[:space:]]+1$' kernel/sched/sched.h
+    test -s kernel/sched/bore.c
+    git diff --check -- include/linux/sched/task.h kernel/fork.c kernel/futex/waitwake.c kernel/sched
+    echo "BORE_VERSION=7.0.3 BORE_FIXED=1 EEVDF_DELAY_DEQUEUE=1"
+fi

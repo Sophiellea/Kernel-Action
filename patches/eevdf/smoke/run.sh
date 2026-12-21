@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 image=$(realpath "$1")
-engine=${2:?expected cfs, eevdf or eevdf-nodefer}
+engine=${2:?expected cfs, eevdf, eevdf-nodefer or bore703}
 log=$(realpath -m "$3")
 cpus=${4:-4}
 source_dir=$(cd "$(dirname "$0")" && pwd -P)
@@ -10,6 +10,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/root"/{dev,proc,sys,cg}
 options=()
+bore_options=()
+if [[ "$engine" == bore703 ]]; then
+    engine=eevdf
+    bore_options+=(-DTEST_BORE)
+fi
 loglevel=5
 case "${HOUJI_CFS:-baseline}" in
     tmpfs|trace|paired) options+=(-DTEST_TMPFS); loglevel=6 ;;
@@ -18,7 +23,7 @@ if [[ "${HOUJI_CFS:-baseline}" == paired ]]; then
     options+=(-DTEST_RFKILL)
     cp "$RUNNER_TEMP/rfkill.ko" "$tmp/root/rfkill.ko"
 fi
-aarch64-linux-gnu-gcc "${options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
+aarch64-linux-gnu-gcc "${options[@]}" "${bore_options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
 (
     cd "$tmp/root"
     sudo mknod -m 600 dev/console c 5 1
@@ -43,6 +48,11 @@ grep -Eq "^SCHED_SMOKE_ENGINE=$engine[[:space:]]*$" "$log"
 grep -Fq 'SCHED_SMOKE_REMOTE_UPDATES=128' "$log"
 grep -Fq 'SCHED_SMOKE_WORKERS=12' "$log"
 grep -Fq 'SCHED_SMOKE_PASS' "$log"
+if (( ${#bore_options[@]} )); then
+    grep -Eq '^SCHED_SMOKE_BORE=7\.0\.3[[:space:]]*$' "$log"
+    grep -Fq 'BORE_ACTIVE burst_ns=' "$log"
+    grep -Fq 'BORE_FUTEX_WAIT_WAKE_EAGAIN_PASS' "$log"
+fi
 if (( ${#options[@]} )); then
     grep -Fq 'TMPFS_XATTR_ACL_PASS' "$log"
     if [[ "$HOUJI_CFS" == trace || "$HOUJI_CFS" == paired ]]; then

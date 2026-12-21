@@ -11,8 +11,13 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#ifdef TEST_RFKILL
+#if defined(TEST_RFKILL) || defined(TEST_BORE)
 #include <sys/syscall.h>
+#endif
+#ifdef TEST_BORE
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <time.h>
 #endif
 #include <unistd.h>
 #ifdef TEST_TMPFS
@@ -35,6 +40,137 @@ static void check(int ok, const char *msg)
 		stop(0);
 	}
 }
+
+#ifdef TEST_BORE
+struct bore_sample {
+	unsigned long long burst, weight;
+	unsigned int penalty, score, waiting;
+};
+
+static int read_bore(const char *path, struct bore_sample *s)
+{
+	FILE *fp = fopen(path, "r");
+	char line[256], version[32] = "";
+	unsigned int delay = 0, seen = 0;
+
+	if (!fp)
+		return 0;
+	*s = (struct bore_sample){0};
+	while (fgets(line, sizeof(line), fp)) {
+		if (sscanf(line, "eevdf.delay_dequeue : %u", &delay) == 1)
+			seen |= 1;
+		else if (sscanf(line, "bore.version : %31s", version) == 1)
+			seen |= 2;
+		else if (sscanf(line, "bore.burst_time : %llu", &s->burst) == 1)
+			seen |= 4;
+		else if (sscanf(line, "bore.penalty : %u", &s->penalty) == 1)
+			seen |= 8;
+		else if (sscanf(line, "bore.score : %u", &s->score) == 1)
+			seen |= 16;
+		else if (sscanf(line, "bore.futex_waiting : %u", &s->waiting) == 1)
+			seen |= 32;
+		else if (sscanf(line, "se.load.weight : %llu", &s->weight) == 1)
+			seen |= 64;
+	}
+	if (ferror(fp))
+		seen = 0;
+	fclose(fp);
+	return seen == 127 && !strcmp(version, "7.0.3") && delay == 1 &&
+	       s->score <= 39 && s->penalty <= 10239 && s->waiting <= 1;
+}
+
+static long long cpu_ns(void)
+{
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t))
+		_exit(20);
+	return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static int bore_worker(int *word)
+{
+	/* ACK sched_prio_to_weight for nice 0..19; arm64 scales by 2^10. */
+	static const unsigned int weights[] = {
+		1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+		110, 87, 70, 56, 45, 36, 29, 23, 18, 15
+	};
+	struct timespec timeout = { .tv_sec = 10 };
+	struct bore_sample s;
+	volatile unsigned long v = 1;
+
+	alarm(20);
+	if (setpriority(PRIO_PROCESS, 0, 0))
+		return 21;
+	if (syscall(SYS_futex, word, FUTEX_WAIT, 0, &timeout, NULL, 0) != 0)
+		return 22;
+	if (!read_bore("/proc/self/sched", &s) || s.waiting)
+		return 23;
+	if (syscall(SYS_futex, word, FUTEX_WAIT, 1, &timeout, NULL, 0) != -1 ||
+	    errno != EAGAIN || !read_bore("/proc/self/sched", &s) || s.waiting)
+		return 24;
+
+	/* At 2^25 ns the default Q8 penalty reaches 768. Sample again if
+	 * a tick updated one of the lockless /proc fields during the read.
+	 */
+	for (int i = 0; i < 8; i++) {
+		long long start = cpu_ns();
+
+		do {
+			for (int j = 0; j < 65536; j++)
+				v = v * 1664525UL + 1013904223UL;
+		} while (cpu_ns() - start < 64000000LL);
+		if (!read_bore("/proc/self/sched", &s) || s.waiting)
+			return 25;
+		if (s.burst >= (1ULL << 25) && s.penalty >= 768 &&
+		    s.score == (s.penalty >> 8) &&
+		    s.weight == (weights[s.score < 19 ? s.score : 19] << 10)) {
+			printf("BORE_ACTIVE burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
+			       s.burst, s.penalty, s.score, s.weight);
+			return 0;
+		}
+	}
+	printf("BORE_MISMATCH burst_ns=%llu penalty_q8=%u score=%u weight=%llu\n",
+	       s.burst, s.penalty, s.score, s.weight);
+	return 26;
+}
+
+static void test_bore(void)
+{
+	struct bore_sample s;
+	int status, *word;
+	char path[64];
+	pid_t p;
+
+	check(read_bore("/proc/self/sched", &s) && !s.waiting, "BORE fields");
+	word = mmap(NULL, sizeof(*word), PROT_READ | PROT_WRITE,
+		    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	check(word != MAP_FAILED, "BORE shared futex");
+	p = fork();
+	check(p >= 0, "BORE fork");
+	if (!p)
+		_exit(bore_worker(word));
+	snprintf(path, sizeof(path), "/proc/%d/sched", p);
+	/* Wait for the actual blocked interval, not a guessed delay. */
+	for (int i = 0; i < 3000; i++) {
+		check(read_bore(path, &s), "BORE child fields");
+		if (s.waiting)
+			break;
+		usleep(1000);
+	}
+	check(s.waiting == 1, "BORE missing futex flag");
+	check(syscall(SYS_futex, word, FUTEX_WAKE, 1, NULL, NULL, 0) == 1,
+	      "BORE futex wake");
+	check(waitpid(p, &status, 0) == p, "BORE waitpid");
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+		printf("BORE_WORKER_STATUS=%d\n", status);
+		stop(0);
+	}
+	check(!munmap(word, sizeof(*word)), "BORE munmap");
+	puts("BORE_FUTEX_WAIT_WAKE_EAGAIN_PASS");
+	puts("SCHED_SMOKE_BORE=7.0.3");
+}
+#endif
 
 #ifdef TEST_TMPFS
 static void test_tmpfs(void)
@@ -187,6 +323,9 @@ int main(void)
 		puts("SCHED_SMOKE_ENGINE=cfs");
 	}
 
+#ifdef TEST_BORE
+	test_bore();
+#endif
 	check(mount("none", "/cg", "cgroup2", 0, NULL) == 0, "mount cpu cgroup");
 	write_file("/cg/cgroup.subtree_control", "+cpu");
 	check(mkdir("/cg/test", 0755) == 0, "mkdir test");

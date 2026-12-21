@@ -11,11 +11,12 @@ on:
   workflow_dispatch:
     inputs:
       scheduler:
-        description: '调度器（eevdf-nodefer 仅关闭延迟出队，供故障定位）'
+        description: '纯 ACK 对照或固定启用 BORE 7.0.3'
         required: true
         type: choice
         default: eevdf
         options:
+          - bore703
           - eevdf
           - eevdf-nodefer
           - cfs
@@ -69,7 +70,8 @@ jobs:
             echo "::error::ack_only 与 kernel_patch_only 不能同时开启" >&2
             exit 1
           fi
-          [[ "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
+          [[ "$ACK_ONLY" == true && "$PATCH_ONLY" == false && "$HOUJI_CFS" == baseline ]]
+          [[ "$SCHEDULER" == bore703 || "$SCHEDULER" == eevdf || "$SCHEDULER" == eevdf-nodefer || "$SCHEDULER" == cfs ]]
           [[ "$VERSION" =~ ^[A-Za-z0-9._-]{0,32}$ ]]
           case "$HOUJI_CFS" in
             baseline) ;;
@@ -471,7 +473,7 @@ jobs:
           grep -qx 'CONFIG_MODVERSIONS=y' "$cfg"
           grep -qx 'CONFIG_ANDROID_KABI_RESERVE=y' "$cfg"
           if grep -Eq '^CONFIG_((TCP_CONG_BBR3|DEFAULT_BBR3|REKERNEL(_[A-Z0-9_]+)?|SCHED_BORE)=[ym]|DEFAULT_TCP_CONG="bbr3")$' "$cfg"; then
-            echo "::error::实验内核意外启用了 BBRv3、Re-Kernel 或 BORE"
+            echo "::error::发现未预期的 BBRv3、Re-Kernel 或独立 SCHED_BORE 配置"
             exit 1
           fi
           if [[ "$FLAVOR" == custom ]]; then
