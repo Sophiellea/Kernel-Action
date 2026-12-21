@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU stress' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
+run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU epoch' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       qemu_only:
-        description: '仅用纯 ACK 在线版 50751832670 测试优先级继承和并发切换'
+        description: '仅用纯 ACK 在线版 50751832670 验证跨代睡眠补偿和进程继承'
         type: boolean
         default: false
       scheduler:
@@ -49,7 +49,7 @@ on:
         type: string
 
 jobs:
-  qemu-stress:
+  qemu-epoch:
     if: inputs.qemu_only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,7 +59,7 @@ jobs:
     steps:
       - name: Validate experiment scope
         env:
-          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-stress' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
+          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-epoch' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
         run: test "$VALID" = true
       - uses: actions/checkout@v7
         with:
@@ -85,22 +85,18 @@ jobs:
           echo 'b4b1ed6139a75f8d3f390e416e5a21511fd5fbae007adfa24a3afd54deb35d2e  patches/eevdf/bore703/0006-sched-bore-7.0.3.patch' | sha256sum --strict -c -
           echo 'c5f914ef745ee0f6a263e772c8db2f8a5473900ff72b09353e84e9238aa21f2e  patches/eevdf/bore703/0007-sched-bore-boot-mode.patch' | sha256sum --strict -c -
           echo '1bb30f297f1130ec66215f49c32052b5aef837ddc54913d4398d20d763374a6f  patches/eevdf/bore703/0008-sched-bore-live.patch' | sha256sum --strict -c -
-          sha256sum source/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_pi.h,live_stress.h,run.sh} > checks/sha256.txt
+          sha256sum source/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_credit.h,live_inherit.h,run.sh} > checks/sha256.txt
           echo "$GITHUB_SHA" > checks/commit.txt
-      - name: Exercise 1 and 4 vCPUs
+      - name: Check wake credit and process inheritance on 4 vCPUs
         run: |
           set -euo pipefail
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-          rc=0
-          for cpus in 1 4; do
-            bash patches/eevdf/smoke/run.sh source/Image bore703-stress "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus" || rc=1
-          done
-          exit "$rc"
+          bash patches/eevdf/smoke/run.sh source/Image bore703-epoch "$GITHUB_WORKSPACE/checks/serial-4.log" 4
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: checks-stress-${{ github.run_id }}-${{ github.run_attempt }}
+          name: checks-epoch-${{ github.run_id }}-${{ github.run_attempt }}
           path: checks/
           if-no-files-found: error
 

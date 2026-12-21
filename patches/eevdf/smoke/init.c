@@ -53,6 +53,10 @@ static void check(int ok, const char *msg)
 
 #ifdef TEST_BORE_LIVE
 #include "live_switch.h"
+#ifdef TEST_BORE_EPOCH
+#include "live_credit.h"
+#include "live_inherit.h"
+#endif
 #ifdef TEST_BORE_STRESS
 #include "live_pi.h"
 #include "live_stress.h"
@@ -455,6 +459,13 @@ int main(void)
 #endif
 #ifdef TEST_BORE_LIVE
 	test_live_switch(n);
+#ifdef TEST_BORE_EPOCH
+	check(n == 4 && live_verify_ctl(n, 2), "epoch initial mode");
+	test_credit(n);
+	check(live_verify_ctl(n, 6), "epoch after credit");
+	test_inherit(n, 6);
+	check(live_verify_ctl(n, 8), "epoch after inheritance");
+#endif
 #ifdef TEST_BORE_STRESS
 	test_live_pi(n);
 	test_live_stress(n);

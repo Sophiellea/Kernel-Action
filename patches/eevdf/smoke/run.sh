@@ -14,7 +14,9 @@ bore_options=()
 boot_mode=
 live=0
 stress=0
+epoch=0
 case "$engine" in
+    bore703-epoch) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_EPOCH); live=1; epoch=1 ;;
     bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
     bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
     bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
@@ -61,6 +63,15 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( epoch )); then
+    [[ "$cpus" == 4 ]]
+    [[ $(grep -c '^BORE_CREDIT case=' "$log") == 3 ]]
+    grep -Fq 'BORE_CREDIT_PASS cases=3 generation=6' "$log"
+    grep -Fq 'BORE_INHERIT_POS gen=6 ' "$log"
+    grep -Fq 'BORE_INHERIT_NEG gen=8 ' "$log"
+    grep -Eq '^BORE_INHERIT_PASS transitions=2 parked=3 window_ns=[1-9][0-9]* generation=8[[:space:]]*$' "$log"
+    if grep -Eq 'BORE_(CREDIT|INHERIT).*FAIL' "$log"; then exit 1; fi
 fi
 if (( stress )); then
     migrations=0
