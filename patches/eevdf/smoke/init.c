@@ -51,6 +51,9 @@ static void check(int ok, const char *msg)
 	}
 }
 
+#ifdef TEST_ATTR
+#include "live_attr.h"
+#endif
 #ifdef TEST_BORE_LIVE
 #include "live_switch.h"
 #ifdef TEST_BORE_STRESS
@@ -458,6 +461,21 @@ int main(void)
 #ifdef TEST_BORE_STRESS
 	test_live_pi(n);
 	test_live_stress(n);
+#endif
+#endif
+#ifdef TEST_ATTR
+#ifdef TEST_BORE_LIVE
+	check(live_verify_ctl(n, 2), "attr initial mode");
+	test_attr(n, 2, 1);
+	check(live_write("0", 0, n, 3), "attr switch off");
+	test_attr(n, 3, 0);
+	check(live_write("1", 0, n, 4), "attr switch on");
+	test_attr(n, 4, 1);
+	check(live_verify_ctl(n, 4), "attr final mode");
+#elif defined(TEST_BORE)
+	test_attr(n, 0, 1);
+#else
+	test_attr(n, 0, 0);
 #endif
 #endif
 #ifdef TEST_BORE_OFF

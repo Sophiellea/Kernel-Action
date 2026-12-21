@@ -14,6 +14,13 @@ bore_options=()
 boot_mode=
 live=0
 stress=0
+attr=0
+case "$engine" in
+    attr-e) engine=eevdf; attr=1 ;;
+    attr-b) engine=bore703; attr=1 ;;
+    attr-r) engine=bore703-live; attr=3 ;;
+esac
+if (( attr )); then options_attr=(-DTEST_ATTR); else options_attr=(); fi
 case "$engine" in
     bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
     bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
@@ -30,7 +37,7 @@ if [[ "${HOUJI_CFS:-baseline}" == paired ]]; then
     options+=(-DTEST_RFKILL)
     cp "$RUNNER_TEMP/rfkill.ko" "$tmp/root/rfkill.ko"
 fi
-aarch64-linux-gnu-gcc "${options[@]}" "${bore_options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
+aarch64-linux-gnu-gcc "${options_attr[@]}" "${options[@]}" "${bore_options[@]}" -static -O2 -Wall -Wextra -Werror "$source_dir/init.c" -o "$tmp/root/init"
 (
     cd "$tmp/root"
     sudo mknod -m 600 dev/console c 5 1
@@ -61,6 +68,12 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( attr )); then
+    [[ $(grep -c '^SCHED_ATTR_PASS ' "$log") == "$attr" ]]
+    [[ $(grep -c '^SCHED_ATTR_RESET ' "$log") == "$attr" ]]
+    [[ $(grep -c '^SCHED_ATTR ' "$log") == $((attr * 7)) ]]
+    if grep -Fq SCHED_ATTR_FAIL "$log"; then exit 1; fi
 fi
 if (( stress )); then
     migrations=0

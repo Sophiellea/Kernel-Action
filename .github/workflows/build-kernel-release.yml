@@ -1,5 +1,5 @@
 name: 6.1.195 调度器实验
-run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU stress' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
+run-name: 6.1.195 / ${{ inputs.qemu_only && 'QEMU attr' || inputs.ack_only && 'ACK' || inputs.kernel_patch_only && 'Kernel-Patch' || '普通版' }} / ${{ inputs.scheduler }} / ${{ inputs.houji_cfs }}
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       qemu_only:
-        description: '仅用纯 ACK 在线版 50751832670 测试优先级继承和并发切换'
+        description: '仅用纯 ACK 的 EEVDF、固定 BORE 和在线切换版对照 fair 调度属性'
         type: boolean
         default: false
       scheduler:
@@ -49,7 +49,7 @@ on:
         type: string
 
 jobs:
-  qemu-stress:
+  qemu-attr:
     if: inputs.qemu_only
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,33 +59,51 @@ jobs:
     steps:
       - name: Validate experiment scope
         env:
-          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-stress' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
+          VALID: ${{ github.repository == 'Sophiellea/Kernel-Action' && github.ref == 'refs/heads/ci/android14-6.1.195-bore703-attr' && inputs.ack_only && !inputs.kernel_patch_only && inputs.scheduler == 'bore703-live' && inputs.houji_cfs == 'baseline' }}
         run: test "$VALID" = true
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: patches/eevdf
-      - name: Verify the pinned pure ACK Image and test sources
+      - name: Verify three pinned pure ACK Images and test sources
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir checks
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50632497872" |
+            jq -e 'select(.id == 50632497872 and .run_attempt == 1 and
+              .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/build-kernel-release.yml" and
+              .head_branch == "exp/android14-6.1.195-eevdf" and
+              .head_sha == "cf917006fe11fc023ed64aa1f32f6de136c085fa") |
+              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source-e.json
+          gh run download 50632497872 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-eevdf-1 -D source/e
+          echo '732ca2a3109843de0d126431deb315f16b79cc2cfbf6c154c3adeaa6db728aa4  source/e/Image' | sha256sum --strict -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50729118654" |
+            jq -e 'select(.id == 50729118654 and .run_attempt == 1 and
+              .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/build-kernel-release.yml" and
+              .head_branch == "ci/android14-6.1.195-bore703" and
+              .head_sha == "c47f4b509680dd2d281a9fbaf4702e9ef2c62c19") |
+              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source-b.json
+          gh run download 50729118654 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-1 -D source/b
+          echo '4f2796bec27eb6ea36aa3fa4f376b67e1a7f803cfc2920344c6b182cd1600a89  source/b/Image' | sha256sum --strict -c -
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/50751832670" |
             jq -e 'select(.id == 50751832670 and .run_attempt == 1 and
               .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
               .path == ".github/workflows/build-kernel-release.yml" and
               .head_branch == "ci/android14-6.1.195-bore703-live" and
               .head_sha == "bc704f89397a8aee8b0accfd38846c3b02ffe2d1") |
-              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source.json
-          gh run download 50751832670 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-live-1 -D source
-          echo 'f87125494b45b5fff5b4a581cec4a225f23d5e822f3f9e22dba768522c38ab2d  source/Image' | sha256sum --strict -c -
+              {id,run_attempt,head_sha,head_branch,conclusion}' > checks/source-r.json
+          gh run download 50751832670 -R "$GITHUB_REPOSITORY" -n Image-6.1.195-ack-bore703-live-1 -D source/r
+          echo 'f87125494b45b5fff5b4a581cec4a225f23d5e822f3f9e22dba768522c38ab2d  source/r/Image' | sha256sum --strict -c -
           echo 'b4b1ed6139a75f8d3f390e416e5a21511fd5fbae007adfa24a3afd54deb35d2e  patches/eevdf/bore703/0006-sched-bore-7.0.3.patch' | sha256sum --strict -c -
           echo 'c5f914ef745ee0f6a263e772c8db2f8a5473900ff72b09353e84e9238aa21f2e  patches/eevdf/bore703/0007-sched-bore-boot-mode.patch' | sha256sum --strict -c -
           echo '1bb30f297f1130ec66215f49c32052b5aef837ddc54913d4398d20d763374a6f  patches/eevdf/bore703/0008-sched-bore-live.patch' | sha256sum --strict -c -
-          sha256sum source/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_pi.h,live_stress.h,run.sh} > checks/sha256.txt
+          sha256sum source/{e,b,r}/Image patches/eevdf/smoke/{init.c,bore_wait_extra.h,live_switch.h,live_pi.h,live_stress.h,live_attr.h,run.sh} > checks/sha256.txt
           echo "$GITHUB_SHA" > checks/commit.txt
       - name: Exercise 1 and 4 vCPUs
         run: |
@@ -93,14 +111,16 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
           rc=0
-          for cpus in 1 4; do
-            bash patches/eevdf/smoke/run.sh source/Image bore703-stress "$GITHUB_WORKSPACE/checks/serial-$cpus.log" "$cpus" || rc=1
+          for group in e b r; do
+            for cpus in 1 4; do
+              bash patches/eevdf/smoke/run.sh "source/$group/Image" "attr-$group" "$GITHUB_WORKSPACE/checks/serial-$group-$cpus.log" "$cpus" || rc=1
+            done
           done
           exit "$rc"
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: checks-stress-${{ github.run_id }}-${{ github.run_attempt }}
+          name: checks-attr-${{ github.run_id }}-${{ github.run_attempt }}
           path: checks/
           if-no-files-found: error
 
