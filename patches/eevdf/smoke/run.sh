@@ -13,7 +13,9 @@ options=()
 bore_options=()
 boot_mode=
 live=0
+stress=0
 case "$engine" in
+    bore703-stress) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE -DTEST_BORE_STRESS); live=1; stress=1 ;;
     bore703-live) engine=eevdf; bore_options+=(-DTEST_BORE -DTEST_BORE_LIVE); live=1 ;;
     bore703)     engine=eevdf; bore_options+=(-DTEST_BORE) ;;
     bore703-on)  engine=eevdf; bore_options+=(-DTEST_BORE_ON); boot_mode=1 ;;
@@ -59,6 +61,12 @@ if (( live )); then
     grep -Fq 'BORE_LIVE gen=1 enabled=0' "$log"
     grep -Fq 'BORE_LIVE gen=2 enabled=1' "$log"
     grep -Fq 'BORE_LIVE_SWITCH_PASS transitions=2 repeats=3 waiter_cleared=1' "$log"
+fi
+if (( stress )); then
+    migrations=0
+    if (( cpus > 1 )); then migrations=128; fi
+    grep -Fq 'BORE_LIVE_PI_PASS boosts=2 releases=2 generation=4' "$log"
+    grep -Fq "BORE_LIVE_STRESS_PASS transitions=128 writers=2 writes=256 forks=128 migrations=$migrations sleepers=72 busy=8 generation=132" "$log"
 fi
 if [[ -n "$boot_mode" ]]; then
     grep -Eq "^BORE_BOOT enabled=$boot_mode generation=0 sysctl_mode=0444 delay_dequeue=1 base_slice_ns=[1-9][0-9]*[[:space:]]*$" "$log"

@@ -53,6 +53,10 @@ static void check(int ok, const char *msg)
 
 #ifdef TEST_BORE_LIVE
 #include "live_switch.h"
+#ifdef TEST_BORE_STRESS
+#include "live_pi.h"
+#include "live_stress.h"
+#endif
 #endif
 
 #if defined(TEST_BORE) || defined(TEST_BORE_OFF)
@@ -451,6 +455,10 @@ int main(void)
 #endif
 #ifdef TEST_BORE_LIVE
 	test_live_switch(n);
+#ifdef TEST_BORE_STRESS
+	test_live_pi(n);
+	test_live_stress(n);
+#endif
 #endif
 #ifdef TEST_BORE_OFF
 	test_bore_off();
